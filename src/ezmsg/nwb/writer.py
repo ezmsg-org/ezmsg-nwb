@@ -317,8 +317,6 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
                         t0 = self._current_msg.axes[targ_dim].offset
                 _ = self.get_session_datetime(t0)
                 self._state.start_timestamp = self.get_session_timestamp(t0)
-                if self.settings.inc_clock == ReferenceClockType.MONOTONIC:
-                    self._state.start_timestamp += time.monotonic() - time.time()
 
                 # Create the container(s) for the new stream.
                 if key in ["epochs", "trials"]:
@@ -461,7 +459,16 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
                 ReferenceClockType.SYSTEM,
                 ReferenceClockType.MONOTONIC,
             ]:
-                self.__class__.shared_t0 = self.get_session_datetime(try_t0).timestamp()
+                t0_wall = self.get_session_datetime(try_t0).timestamp()
+                if inc_clock == ReferenceClockType.MONOTONIC:
+                    # Bracket time.monotonic() around time.time() once so every
+                    # writer in this session shares an identical monotonic anchor.
+                    m1 = time.monotonic()
+                    w = time.time()
+                    m2 = time.monotonic()
+                    self.__class__.shared_t0 = t0_wall + ((m1 + m2) * 0.5 - w)
+                else:
+                    self.__class__.shared_t0 = t0_wall
             else:
                 self.__class__.shared_t0 = try_t0 if try_t0 is not None else 0.0
                 ez.logger.warning(
