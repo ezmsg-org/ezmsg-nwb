@@ -56,6 +56,7 @@ from ezmsg.baseproc import (
 from ezmsg.util.messages.axisarray import AxisArray
 from hdmf.backends.hdf5.h5_utils import H5DataIO
 
+from .util import ReferenceClockType
 from .writer import (
     NWBSink,
     NWBSinkConsumer,
@@ -516,14 +517,16 @@ class NWBPipelineSettingsSinkConsumer(NWBSinkConsumer):
     def _close_locked(self, state: NWBPipelineSettingsSinkState, write: bool, log: bool) -> None:
         if state.io is None:
             return
+        # Match the incoming clock domain when flushing intervals at close.
+        now = time.monotonic() if self.settings.inc_clock == ReferenceClockType.MONOTONIC else time.time()
         # If we received per-component INITIAL events but never saw the
         # sentinel before close, materialize the buffer as a merged anchor
         # row now so the snapshot still hits disk.
         if state.pending_initial_state is not None:
-            self._flush_pending_initial(time.time())
+            self._flush_pending_initial(now)
         # Flush any open pipeline-settings interval so it lands in the file.
         if state.settings_state and state.settings_active_since is not None:
-            self._flush_settings_interval(time.time(), state.settings_prev_component)
+            self._flush_settings_interval(now, state.settings_prev_component)
             state.settings_active_since = None
 
         # Compute b_delete here (parent's logic + settings-table check) so
