@@ -641,3 +641,39 @@ def test_seek_preserves_slicer(test_nwb_path):
     assert r is not None
     assert r.data.shape[0] == 25
     assert producer._state.sample_idx == 75
+
+
+def test_a_seek_during_the_file_open_is_not_lost(test_nwb_path):
+    """The open runs in a worker thread; a scrub pushed meanwhile skips its own
+    seek and must be applied once the open finishes."""
+    import asyncio
+    import dataclasses
+
+    producer = NWBClockDrivenProducer(
+        settings=NWBClockDrivenSettings(
+            fs=50.0,
+            n_time=25,
+            filepath=test_nwb_path,
+            stream_key="BinnedSpikes",
+            reference_clock=ReferenceClockType.UNKNOWN,
+        )
+    )
+    opening, release = threading.Event(), threading.Event()
+    reset = producer._reset_state
+
+    def slow_reset(time_axis):
+        reset(time_axis)  # sought to the offset in force when the open began
+        opening.set()
+        release.wait(5)
+
+    producer._reset_state = slow_reset
+
+    async def scenario():
+        tick = asyncio.ensure_future(producer.__acall__(AxisArray.LinearAxis(gain=1.0, offset=0.0)))
+        await asyncio.to_thread(opening.wait, 5)
+        producer.update_settings(dataclasses.replace(producer.settings, start_offset=1.0))
+        release.set()
+        return await tick
+
+    asyncio.run(scenario())
+    assert producer._state.sample_idx == 50 + 25  # sought to 1 s (50 samples), then read one chunk
