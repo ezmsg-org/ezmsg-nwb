@@ -104,6 +104,8 @@ class NWBClockDrivenState(ClockDrivenState):
     so a seek or a reopened file cannot repeat the previous number."""
     last: AxisArray | None = None
     """The last message with samples, until the end-of-stream marker that follows it is sent."""
+    opened_offset: float = 0.0
+    """The ``start_offset`` the last file open sought to."""
 
 
 class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWBClockDrivenState]):
@@ -150,6 +152,11 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         this, the unit's event loop is held for the whole duration.
         """
         await asyncio.to_thread(self._reset_state, time_axis)
+        # A scrub that landed while the file was opening skipped its seek
+        # (``update_settings`` leaves it to the reset), and the open may have
+        # read the offset before it changed.
+        if self._state.slicer is not None and self.settings.start_offset != self._state.opened_offset:
+            self.seek(self.settings.start_offset)
 
     def _reset_state(self, time_axis: LinearAxis) -> None:
         if self._state.slicer is not None:
@@ -215,7 +222,8 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         # file_t is used by the time-window path. Both are kept in sync so
         # that hot-updates that switch between read strategies stay coherent.
         self._state.fractional_samples = 0.0
-        self.seek(self.settings.start_offset)
+        self._state.opened_offset = self.settings.start_offset
+        self.seek(self._state.opened_offset)
 
     def seek(self, start_offset: float) -> None:
         """Move the playback position to ``start_offset`` seconds past the stream's t0.
