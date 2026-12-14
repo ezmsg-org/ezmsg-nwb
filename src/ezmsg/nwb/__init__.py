@@ -1,3 +1,5 @@
+import hdf5plugin  # noqa: F401  registers HDF5 filters (JPEG-LS) so compressed recordings read
+
 from .__version__ import __version__ as __version__
 from .clockdriven import NWBClockDrivenProducer as NWBClockDrivenProducer
 from .clockdriven import NWBClockDrivenSettings as NWBClockDrivenSettings
