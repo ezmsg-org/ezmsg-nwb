@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from conftest import CHANNEL_CONVERSION, CONVERSION, DECLARED_UNIT, MARKER_N, OFFSET, expected
-from ezmsg.util.messages.axisarray import AxisArray
+from ezmsg.util.messages.axisarray import AxisArray, compute_config_id
 from ezmsg.util.messages.util import replace
 
 from ezmsg.nwb import (
@@ -105,6 +105,37 @@ def test_output_config_id_announces_what_was_done(scaled_nwb_path):
     assert NWBScalingTransformer(settings=NWBScalingSettings())(at_reader).config_id == at_reader.config_id
     undeclared = message(np.ones((4, 2), dtype=np.int16), StreamScaling(0.5, 0.0, "volts", False, True))
     assert NWBScalingTransformer(settings=NWBScalingSettings())(undeclared).config_id == 0
+
+
+def test_every_output_layout_has_its_own_config_id():
+    """What baseproc would check per message, were it not turned off for this class:
+    no two layouts share a ``config_id``, across streams and settings changes."""
+    assert not NWBScalingTransformer.VERIFY_OUTPUT_CONFIG
+    per_channel = TestScalingOnAnAxis.concatenated
+    inputs = [
+        message(np.ones((4, 2), dtype=np.int16), StreamScaling(0.5, 0.0, "volts", False, True)),
+        message(np.ones((4, 2), dtype=np.int16), StreamScaling(1.0, 0.0, "volts", False, True), key="Identity"),
+        message(np.ones((4, 2), dtype=np.int16), None, key="Unscaled"),
+        replace(per_channel({GAIN_ATTR: [0.25, 0.5]}), key="Gains"),
+        replace(per_channel({UNIT_ATTR: ["uV", "volts"]}), key="Units"),
+    ]
+    inputs = [replace(m, config_id=compute_config_id(m)) for m in inputs]
+    tx = NWBScalingTransformer(settings=NWBScalingSettings())
+    layouts = {}
+    for name, value in (
+        ("conversion_dtype", "float32"),
+        ("conversion_dtype", "float64"),
+        ("target_unit", "uV"),
+        ("target_unit", "volts"),
+        ("unit_override", "mV"),
+        ("conversion_dtype", "float32"),
+    ):
+        tx.update_settings(NWBScalingSettings(**{name: value}))
+        for msg in inputs * 2:
+            out = tx(msg)
+            layout = compute_config_id(out)
+            assert layouts.setdefault(out.config_id, layout) == layout, (name, value, msg.key)
+    assert len(set(layouts.values())) > len(inputs)
 
 
 # --- Idempotence -------------------------------------------------------------
