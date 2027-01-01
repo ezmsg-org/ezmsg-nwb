@@ -62,7 +62,7 @@ COLUMN_SOURCES: dict[str, tuple[str, ...]] = {
     "size": ("size",),
     "label": ("label",),
     "bank": ("bank",),
-    "elec": ("term", "elec"),
+    "elec": ("term", "elec", "pin"),
     "headstage": ("headstage",),
 }
 """Which electrodes-table columns feed each field, in order of preference.
@@ -75,6 +75,9 @@ Accepting the latter as a fallback would fill a micrometre field with
 millimetre-scale brain coordinates -- and, because almost every NWB file with
 electrodes carries ``x``/``y``, it would also make :func:`has_channel_metadata`
 answer True for files that have no channel map at all.
+
+``pin`` is also what a writer might call something else, such as a connector pin's
+name, so it counts only when it holds numbers; see :func:`_source`.
 """
 
 
@@ -138,26 +141,35 @@ def _bank_letter(value: typing.Any) -> str:
     return chr(ord("A") + number - 1) if 1 <= number <= 26 else ""
 
 
-def _column(table: typing.Any, names: tuple[str, ...], region_idx: np.ndarray) -> typing.Optional[np.ndarray]:
+def _source(table: typing.Any, field: str) -> typing.Optional[str]:
+    """The electrodes column that feeds *field*, or None if the table has none."""
+    available = getattr(table, "colnames", ()) or ()
+    for name in COLUMN_SOURCES[field]:
+        if name not in available:
+            continue
+        if name == "pin":
+            values = _column_values(table[name])
+            if values is None or values.dtype.kind not in "iuf":
+                continue
+        return name
+    return None
+
+
+def _column(table: typing.Any, name: typing.Optional[str], region_idx: np.ndarray) -> typing.Optional[np.ndarray]:
     """One electrodes column, subset to a series' region, or None if absent.
 
     Reads the column directly rather than through ``to_dataframe()``: the whole
     table would be materialized into pandas to fetch a few of its columns, which
     costs ~12 ms per series at open.
     """
-    available = set(getattr(table, "colnames", ()) or ())
-    for name in names:
-        if name in available:
-            return np.asarray(table[name].data[:])[region_idx]
-    return None
+    if name is None or name not in (getattr(table, "colnames", ()) or ()):
+        return None
+    return np.asarray(table[name].data[:])[region_idx]
 
 
 def has_channel_metadata(table: typing.Any) -> bool:
     """Whether this table carries anything beyond labels to build an axis from."""
-    available = set(getattr(table, "colnames", ()) or ())
-    return any(
-        candidate in available for field, names in COLUMN_SOURCES.items() if field != "label" for candidate in names
-    )
+    return any(_source(table, field) for field in COLUMN_SOURCES if field != "label")
 
 
 def build_channel_axis(
@@ -190,7 +202,8 @@ def build_channel_axis(
 
     # Any other column a writer stored -- ``unit``, application fields -- follows the live fields, which keep
     #  their place so code reading ``ch["x"]`` is unaffected.
-    skip = NWB_ELECTRODE_COLUMNS | set(CHANNEL_DTYPE.names) | {c for names in COLUMN_SOURCES.values() for c in names}
+    sources = {field: _source(table, field) for field in COLUMN_SOURCES}
+    skip = NWB_ELECTRODE_COLUMNS | set(CHANNEL_DTYPE.names) | set(sources.values())
     extras = {name: _column_values(table[name], region_idx) for name in table.colnames if name not in skip}
     extras = {name: values for name, values in extras.items() if values is not None}
 
@@ -200,16 +213,16 @@ def build_channel_axis(
         out[name] = values
 
     for field in ("x", "y", "size", "elec", "headstage"):
-        values = _column(table, COLUMN_SOURCES[field], region_idx)
+        values = _column(table, sources[field], region_idx)
         if values is not None:
             # Positions arrive as float µm; the live source's fields are int32.
             out[field] = np.rint(np.asarray(values, dtype=np.float64)).astype(np.int32)
 
-    labels = _column(table, COLUMN_SOURCES["label"], region_idx)
+    labels = _column(table, sources["label"], region_idx)
     if labels is not None:
         out["label"] = as_text_array(labels)
 
-    banks = _column(table, COLUMN_SOURCES["bank"], region_idx)
+    banks = _column(table, sources["bank"], region_idx)
     if banks is not None:
         out["bank"] = [_bank_letter(b) for b in banks]
 
@@ -235,7 +248,7 @@ def _warn_on_merged_arrays(
     when this has happened even though it is not what the identity is built from
     (the live source has no such column, and matching it is the point).
     """
-    groups = _column(table, ("group_name",), region_idx)
+    groups = _column(table, "group_name", region_idx)
     if groups is None:
         return
     merged: dict[str, set[str]] = {}
