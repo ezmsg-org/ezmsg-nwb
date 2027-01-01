@@ -12,6 +12,7 @@ import ast
 import numpy as np
 import pytest
 from conftest import ELEC_N_CH, ELEC_PITCH
+from hdmf.common import DynamicTable
 
 from ezmsg.nwb import (
     CHANNEL_DTYPE,
@@ -22,6 +23,7 @@ from ezmsg.nwb import (
     array_identity,
     has_channel_metadata,
 )
+from ezmsg.nwb.electrodes import build_channel_axis
 
 LIVE_SOURCE = "/Users/chad/Work/Tools/Neurophys/EZMSG/ezmsg-blackrock/src/ezmsg/blackrock/channel_map.py"
 
@@ -92,6 +94,38 @@ def test_fields_come_from_the_expected_columns(mapped_nwb_path):
     np.testing.assert_array_equal(ch["elec"], [i % 4 + 1 for i in range(ELEC_N_CH)])
     np.testing.assert_array_equal(ch["headstage"], [1, 1, 1, 1, 1, 1, 2, 2])
     assert ch["label"][0] == "elec1-m1-1"
+
+
+def electrodes_table(**columns):
+    table = DynamicTable(name="electrodes", description="d")
+    for name in columns:
+        table.add_column(name, "d")
+    for row in zip(*columns.values()):
+        table.add_row(**dict(zip(columns, row)))
+    return table
+
+
+@pytest.mark.parametrize("pin", [[3, 4], [3.0, 4.0], ["3", "4"]])
+def test_a_pin_column_gives_the_electrode_in_the_bank(pin):
+    table = electrodes_table(pin=pin)
+    assert has_channel_metadata(table)
+    ch = build_channel_axis(table, np.array([1, 0]))
+    np.testing.assert_array_equal(ch["elec"], [4, 3])
+    assert ch.dtype == CHANNEL_DTYPE
+
+
+@pytest.mark.parametrize("name", ["term", "elec"])
+def test_pin_is_the_last_choice_and_is_kept_when_not_used(name):
+    ch = build_channel_axis(electrodes_table(pin=[30, 40], **{name: [1, 2]}), np.array([0, 1]))
+    np.testing.assert_array_equal(ch["elec"], [1, 2])
+    np.testing.assert_array_equal(ch["pin"], [30, 40])
+
+
+def test_a_pin_that_is_not_a_number_is_only_an_extra_column():
+    ch = build_channel_axis(electrodes_table(bank=["A", "B"], pin=["A3", "B4"]), np.array([0, 1]))
+    np.testing.assert_array_equal(ch["elec"], [0, 0])
+    np.testing.assert_array_equal(ch["pin"], ["A3", "B4"])
+    assert not has_channel_metadata(electrodes_table(pin=["A3", "B4"]))
 
 
 def test_array_identity_separates_connectors_and_headstages(mapped_nwb_path):
