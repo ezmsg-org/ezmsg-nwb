@@ -67,6 +67,28 @@ def test_a_differing_gain_is_promoted_onto_the_ch_axis():
     assert out.attrs[UNIT_ATTR] == "volts"
 
 
+def test_a_promoted_gain_is_applied_per_channel():
+    from ezmsg.nwb.convert import NWBScalingSettings, NWBScalingTransformer
+
+    a, b = message(0.25, "a"), message(0.50, "b")
+    a.data += 4
+    b.data += 4
+    out = NWBScalingTransformer(NWBScalingSettings())(concatenate(a, b))
+
+    np.testing.assert_array_equal(out.data[0], [1.0, 1.0, 2.0, 2.0])
+    assert out.attrs == {"unit": "volts"}
+    assert GAIN_ATTR not in out.axes["ch"].data.dtype.names
+
+
+def test_a_third_stream_concat_drops_the_gain_of_is_refused():
+    """Concat keeps the axis field the first two share and drops the third's attr."""
+    from ezmsg.nwb.convert import NWBScalingSettings, NWBScalingTransformer
+
+    out = concatenate(concatenate(message(0.25, "a"), message(0.50, "b")), message(0.75, "c"))
+    with pytest.raises(ValueError, match="2 of 6 elements"):
+        NWBScalingTransformer(NWBScalingSettings())(out)
+
+
 def test_an_equal_vector_gain_is_kept_as_an_attr():
     """ezmsg-sigproc 3.13 keeps a non-scalar attr when both inputs hold equal
     values. A vector gain only exists when a file's channel_conversion entries

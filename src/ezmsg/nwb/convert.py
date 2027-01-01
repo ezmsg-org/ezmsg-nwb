@@ -39,7 +39,9 @@ from ezmsg.util.messages.util import replace
 
 from .scaling import (
     DEFAULT_CONVERSION_DTYPE,
+    GAIN_ATTR,
     SCALING_ATTRS,
+    UNIT_ATTR,
     StreamScaling,
     VoltageUnit,
     coerce_voltage_unit,
@@ -47,6 +49,7 @@ from .scaling import (
     is_identity_scaling,
     is_voltage_stream,
     override_for,
+    parse_voltage_unit,
     scaling_fingerprint,
     unit_ratio,
 )
@@ -95,12 +98,40 @@ def _scaling_from_unit(attrs: typing.Mapping[str, typing.Any]) -> typing.Optiona
     return StreamScaling(gain=1.0, offset=0.0, unit=str(unit), applied=True, voltage=True)
 
 
+def _promoted_axis(message: AxisArray) -> typing.Optional[str]:
+    """The axis holding scaling that was moved off ``attrs``, or None.
+
+    ``ezmsg-sigproc``'s ``Concat`` does this when its inputs disagree: each
+    differing key becomes a field on the axis it concatenated along. A ``unit``
+    field counts only when nothing in ``attrs`` already answers for the data,
+    since a ``ch`` axis may have a column of that name for its own reasons.
+    """
+    keys = SCALING_ATTRS
+    if GAIN_ATTR not in message.attrs and "unit" not in message.attrs:
+        keys = (*SCALING_ATTRS, "unit")
+    for name, axis in message.axes.items():
+        fields = getattr(getattr(axis, "data", None), "dtype", None)
+        if fields is not None and fields.names and name in message.dims and any(k in fields.names for k in keys):
+            return name
+    return None
+
+
+def _source(message: AxisArray, axis: typing.Optional[str]) -> typing.Optional[tuple]:
+    """A by-value summary of everything a plan for *message* is built from."""
+    if axis is None:
+        return scaling_fingerprint(message.attrs)
+    in_attrs = scaling_fingerprint({**dict.fromkeys(SCALING_ATTRS), **message.attrs})
+    # No fingerprint means the contents are unknown, which must not match anything.
+    contents = message.axes[axis].fingerprint or object()
+    return (*in_attrs, message.attrs.get("unit"), axis, tuple(message.dims), contents)
+
+
 @dataclass
 class _Plan:
     """Everything a stream needs, resolved once and reused per message.
 
-    ``source`` is the :func:`~ezmsg.nwb.scaling.scaling_fingerprint` of the attrs
-    this was built from -- a by-value summary, so a stage that rebuilds attrs
+    ``source`` is the :func:`_source` of the message this was built from -- a
+    by-value summary, so a stage that rebuilds attrs
     without changing the scaling still hits, and a stream whose scaling genuinely
     changes mid-run rebuilds. None when the message reported no scaling.
 
@@ -133,6 +164,20 @@ class _Plan:
     in_id: int = 0
     out_id: int = 0
     """``config_id`` for outputs, derived once per ``in_id``; 0 for an undeclared input."""
+    axis: typing.Optional[str] = None
+    """The axis the scaling was read from, or None when it was all in attrs."""
+    axis_ref: typing.Any = None
+    """That axis itself, for the same identity check as ``attrs_ref``."""
+    out_axis: typing.Any = None
+    """Its replacement, without the spent scaling; None when nothing else was on it."""
+
+    def out_axes(self, message: AxisArray) -> dict[str, typing.Any]:
+        if self.axis is None:
+            return message.axes
+        axes = {**message.axes, self.axis: self.out_axis}
+        if self.out_axis is None:
+            del axes[self.axis]
+        return axes
 
 
 @processor_state
@@ -166,6 +211,10 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
     it would be worse than doing nothing. One that kept its ``unit`` is still
     retargetable -- see :func:`_scaling_from_unit`.
 
+    Scaling that ``Concat`` moved onto an axis because its inputs disagreed is
+    read from there, per element, and consumed from there. If the elements end up
+    in different units, ``unit`` is a field on that axis instead of an attr.
+
     State is a plan per stream key, not a single current plan, because one
     reader publishes every stream on one output: with a single plan, two
     interleaved streams would evict each other on every message and the cache
@@ -179,25 +228,20 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
             # plan was resolved against the old ones.
             plans = self._state.plans = {}
             self._state.settings_ref = self.settings
-        fingerprint = scaling_fingerprint(message.attrs)
+        axis = _promoted_axis(message)
+        source = _source(message, axis)
         plan = plans.get(message.key)
-        if plan is not None and plan.source == fingerprint:
+        if plan is not None and plan.source == source:
             # Same scaling, different attrs dict -- an upstream stage rebuilt it.
             plan.attrs_ref = message.attrs
-            return
-        plans[message.key] = self._build_plan(message, fingerprint)
+        elif axis is None:
+            plan = plans[message.key] = self._build_plan(message, source)
+        else:
+            plan = plans[message.key] = self._build_promoted_plan(message, source, axis)
+        plan.axis_ref = message.axes[axis] if axis is not None else None
 
     def _build_plan(self, message: AxisArray, fingerprint: typing.Optional[tuple]) -> _Plan:
-        scaling = StreamScaling.from_attrs(message.attrs) or _scaling_from_unit(message.attrs)
-        if scaling is None:
-            return _Plan(source=None, attrs_ref=message.attrs, out_attrs=message.attrs, passthrough=True)
-        requested = override_for(self.settings.target_unit, message.key)
-        target = coerce_voltage_unit(requested) if requested is not None and scaling.voltage else None
-
-        if scaling.applied:
-            resolved = self._plan_retarget(message, scaling, target)
-        else:
-            resolved = self._plan_apply(message, scaling, target)
+        resolved = self._resolve(message, message.attrs)
         if resolved is None:
             return _Plan(source=fingerprint, attrs_ref=message.attrs, out_attrs=message.attrs, passthrough=True)
 
@@ -245,6 +289,89 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
             ndim=message.data.ndim,
             parts=("scaled", final.unit, gain, offset, out_dtype.str),
         )
+
+    def _build_promoted_plan(self, message: AxisArray, source: tuple, axis: str) -> _Plan:
+        """Resolve each element of *axis* as if it were a stream of its own."""
+        if isinstance(message.attrs.get(GAIN_ATTR), np.ndarray):
+            raise ValueError(
+                f"{message.key!r} has a per-channel gain in attrs and more scaling on its {axis!r} axis, so the "
+                f"two cannot be matched up. Apply the conversion before the streams are concatenated."
+            )
+        ax = message.axes[axis]
+        names = ax.data.dtype.names
+        fields = [k for k in (*SCALING_ATTRS, "unit") if k in names]
+        gains, offsets, units = [], [], []
+        passthrough = True
+        for row in ax.data[fields].tolist():
+            attrs = {**message.attrs, **dict(zip(fields, row))}
+            resolved = self._resolve(message, attrs)
+            if resolved is None:
+                gain, offset, unit = 1.0, 0.0, str(attrs.get(UNIT_ATTR, attrs.get("unit", "")))
+            else:
+                passthrough = False
+                gain, offset, unit = resolved[0], resolved[1], resolved[2].unit
+            gains.append(gain)
+            offsets.append(offset)
+            units.append(unit)
+        if passthrough:
+            return _Plan(source=source, attrs_ref=message.attrs, out_attrs=message.attrs, passthrough=True, axis=axis)
+
+        gain_arr, offset_arr = np.array(gains), np.array(offsets)
+        # Concat fills in NaN, or 0 when it merges axes, for an input that had no gain to give.
+        missing = np.flatnonzero(~np.isfinite(gain_arr) | (gain_arr == 0) | ~np.isfinite(offset_arr))
+        if missing.size:
+            raise ValueError(
+                f"{missing.size} of {len(gains)} elements on the {axis!r} axis of {message.key!r} report no gain or "
+                f"offset (first: {missing[0]}), while others do. Apply the conversion to each stream before "
+                f"concatenating them."
+            )
+
+        if len(set(units)) > 1:
+            # Two spellings of one unit are not a disagreement.
+            units = [getattr(parse_voltage_unit(u), "value", u) for u in units]
+        mixed = len(set(units)) > 1
+        out_attrs = {k: v for k, v in message.attrs.items() if k not in SCALING_ATTRS and k != "unit"}
+        columns = {n: ax.data[n] for n in names if n not in fields}
+        if mixed:
+            columns["unit"] = np.array(units)
+        else:
+            out_attrs["unit"] = units[0]
+        out_axis = None
+        if columns:
+            data = np.empty(len(units), dtype=[(n, c.dtype, c.shape[1:]) for n, c in columns.items()])
+            for n, c in columns.items():
+                data[n] = c
+            out_axis = replace(ax, data=data)
+
+        plan = _Plan(source=source, attrs_ref=message.attrs, out_attrs=out_attrs, axis=axis, out_axis=out_axis)
+        if not offset_arr.any() and is_identity_scaling(gain_arr, 0.0):
+            plan.identity = True
+            plan.parts = ("identity", tuple(units))
+            return plan
+        plan.dtype = np.dtype(self.settings.conversion_dtype)
+        shape = [1] * message.data.ndim
+        shape[message.dims.index(axis)] = len(units)
+        plan.gain = gain_arr.astype(plan.dtype).reshape(shape)
+        plan.offset = offset_arr.astype(plan.dtype).reshape(shape) if offset_arr.any() else None
+        plan.parts = ("scaled", tuple(units), gain_arr, offset_arr, plan.dtype.str)
+        return plan
+
+    def _resolve(
+        self, message: AxisArray, attrs: typing.Mapping[str, typing.Any]
+    ) -> typing.Optional[tuple[typing.Any, float, StreamScaling]]:
+        """The gain and offset to apply for what *attrs* report, and the result.
+
+        None when there is nothing to do: no scaling reported, or already in the
+        unit asked for.
+        """
+        scaling = StreamScaling.from_attrs(attrs) or _scaling_from_unit(attrs)
+        if scaling is None:
+            return None
+        requested = override_for(self.settings.target_unit, message.key)
+        target = coerce_voltage_unit(requested) if requested is not None and scaling.voltage else None
+        if scaling.applied:
+            return self._plan_retarget(message, scaling, target)
+        return self._plan_apply(message, scaling, target)
 
     def _plan_retarget(
         self, message: AxisArray, scaling: StreamScaling, target: typing.Optional[VoltageUnit]
@@ -297,7 +424,11 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
 
     def _process(self, message: AxisArray) -> AxisArray:
         plan = self._state.plans.get(message.key)
-        if plan is None or plan.attrs_ref is not message.attrs:
+        if (
+            plan is None
+            or plan.attrs_ref is not message.attrs
+            or (plan.axis is not None and message.axes.get(plan.axis) is not plan.axis_ref)
+        ):
             # Not hashed while config_id is unchanged, and config_id may leave attrs (the scaling) out.
             self._reset_state(message)
             plan = self._state.plans[message.key]
@@ -307,7 +438,7 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
             plan.in_id = message.config_id
             plan.out_id = message.config_id and chain_config_id(message.config_id, plan.parts)
         if plan.identity:
-            return replace(message, attrs=plan.out_attrs, config_id=plan.out_id)
+            return replace(message, axes=plan.out_axes(message), attrs=plan.out_attrs, config_id=plan.out_id)
         data = message.data
         if plan.n_ch >= 0 and (data.ndim != plan.ndim or data.shape[1] != plan.n_ch):
             # Re-checked per message, not just per plan: the plan is keyed on the
@@ -317,7 +448,7 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
         out = np.multiply(data, plan.gain, dtype=plan.dtype)
         if plan.offset is not None:
             out += plan.offset
-        return replace(message, data=out, attrs=plan.out_attrs, config_id=plan.out_id)
+        return replace(message, data=out, axes=plan.out_axes(message), attrs=plan.out_attrs, config_id=plan.out_id)
 
 
 def _check_channels(n_gain: int, shape: tuple[int, ...], stream_key: str) -> None:
