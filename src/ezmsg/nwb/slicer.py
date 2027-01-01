@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import math
 import os
 import time
@@ -450,6 +451,8 @@ class NWBSlicer:
             seen_addresses.add(addr)
             deduped.append((addr, ts))
         all_timeseries = deduped
+        self._all_timeseries = [ts for _, ts in all_timeseries]
+        self._all_intervals = list((time_intervals or {}).values())
 
         # When a stream_keys filter is set and dejitter is on, also admit each
         # requested stream's ``*_device_ts`` partner into discovery even though
@@ -902,6 +905,31 @@ class NWBSlicer:
     def stop_time(self) -> float:
         """Global stop time across all streams (with ts_off applied)."""
         return self._stop_time
+
+    @functools.cached_property
+    def longest_duration(self) -> float:
+        """Seconds from first sample to end of the longest stream in the file.
+
+        Covers every stream, whatever ``stream_keys`` asks for, and uses only what the
+        file stores, so readers of different streams get the same number.
+        """
+        durations = [0.0]
+        for table in self._all_intervals:
+            if table is not None and len(table):
+                durations.append(float(max(table.start_time[-1], table.stop_time[-1]) - table.start_time[0]))
+        for series in self._all_timeseries:
+            if series.name.endswith("_device_ts") or series.data.size == 0:
+                continue
+            if series.timestamps is None:
+                durations.append(series.data.shape[0] / series.rate if series.rate else 0.0)
+                continue
+            # The tail alone gives the sample period: no need to read every timestamp.
+            n = series.timestamps.shape[0]
+            tail = np.asarray(series.timestamps[max(0, n - 1024) :], dtype=float)
+            is_event = isinstance(series, pynwb.misc.AnnotationSeries)
+            period = 0.0 if is_event or n < 2 else float(np.median(np.diff(tail)))
+            durations.append(float(tail[-1]) - float(series.timestamps[0]) + period)
+        return max(d for d in durations if math.isfinite(d))
 
     def get_stream_info(self, key: str) -> StreamInfo:
         """Return the StreamInfo for a given stream key."""

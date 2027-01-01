@@ -36,6 +36,16 @@ class NWBClockDrivenSettings(ClockDrivenSettings):
     meaningful when ``n_time`` is ``None`` (variable chunk size); with a fixed
     ``n_time`` the rate acts as a pause/unpause gate since chunk size is fixed.
     """
+    loop: bool = False
+    """Start again when the file runs out, instead of ending the stream.
+
+    Playback wraps on the first tick after the longest stream in the file has ended,
+    whichever stream this unit reads, so units sharing a clock, ``start_offset`` and
+    ``playback_rate`` stay aligned. A shorter stream has no samples until then. Each pass
+    begins at ``start_offset`` (at 0 if that is past the end), as a new
+    :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`, and its times carry on from
+    the pass before rather than repeating the file's. No end-of-stream message is sent.
+    """
     gap_tol: typing.Optional[float] = None
     """.. deprecated:: Ignored. Gaps are now found with ``gap_tolerance``."""
     gap_tolerance: float = GAP_MIN_S
@@ -104,6 +114,13 @@ class NWBClockDrivenState(ClockDrivenState):
     so a seek or a reopened file cannot repeat the previous number."""
     last: AxisArray | None = None
     """The last message with samples, until the end-of-stream marker that follows it is sent."""
+    pos: float = 0.0
+    """Seconds past t0 that the clock has reached. Unlike ``file_t`` it is not rounded to this
+    stream's samples and does not stop at its end, so sibling producers agree on it exactly."""
+    pass_end: float | None = None
+    """``pos`` when this pass ran out, while samples held back by a gap are still to be sent."""
+    time_shift: float = 0.0
+    """Added to every output time: the playback time of the passes already finished."""
     opened_offset: float = 0.0
     """The ``start_offset`` the last file open sought to."""
 
@@ -126,7 +143,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
     # follows up with :meth:`seek`. Anything else — filepath, stream_key,
     # reference_clock, reref_now, fs — routes through ``_request_reset`` and
     # the next clock tick triggers a fresh :meth:`_reset_state`.
-    NONRESET_SETTINGS_FIELDS = frozenset({"start_offset", "playback_rate", "n_time"})
+    NONRESET_SETTINGS_FIELDS = frozenset({"start_offset", "playback_rate", "n_time", "loop"})
 
     def update_settings(self, new_settings: NWBClockDrivenSettings) -> None:
         old_offset = self.settings.start_offset
@@ -140,6 +157,8 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
     def exhausted(self) -> bool:
         if self._state.slicer is None:
             return False  # Not yet initialized / idle — not exhausted
+        if self.settings.loop:
+            return False
         if self._state.is_event or self._state.has_timestamps:
             return False  # Time-window streams don't track exhaustion via index
         return self._state.sample_idx >= self._state.n_total_samples and self._state.last is None
@@ -222,6 +241,9 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         # file_t is used by the time-window path. Both are kept in sync so
         # that hot-updates that switch between read strategies stay coherent.
         self._state.fractional_samples = 0.0
+        self._state.time_shift = 0.0
+        if self.settings.loop:
+            slicer.longest_duration  # Cached; read it here, off the event loop.
         self._state.opened_offset = self.settings.start_offset
         self.seek(self._state.opened_offset)
 
@@ -238,10 +260,50 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         else:
             self._state.sample_idx = 0
         self._state.file_t = self._state.t0 + start_offset
+        self._state.pos = start_offset
+        self._state.pass_end = None
         # What comes next does not continue what came before.
         self._state.ts_idx = None
         self._state.segment += 1
         self._state.last = None
+
+    def _pass_done(self) -> bool:
+        """Whether the clock has reached the end of the file's longest stream, with ``loop`` on."""
+        # The microsecond absorbs rounding in the sum of ticks. The tick that gets here reads
+        # its stream to the end, so it costs no samples.
+        return self.settings.loop and self._state.pos + 1e-6 >= self._state.slicer.longest_duration
+
+    def _wrap(self) -> None:
+        """Begin the next pass, unless a gap in the last window held samples back: those go first."""
+        state = self._state
+        if state.pass_end is None:
+            state.pass_end = state.pos
+        if state.ts_idx is not None and state.ts_idx < state.n_total_samples:
+            return
+        start = self.settings.start_offset
+        if start >= state.slicer.longest_duration:
+            start = 0.0
+        late = state.pos - state.pass_end
+        state.time_shift += state.pass_end - start
+        state.fractional_samples = 0.0
+        self.seek(start)
+        if late:
+            # Siblings are already this far into the new pass. Catch up in this tick's chunk.
+            state.ts_idx = state.slicer.index_at(self.settings.stream_key, state.file_t)
+            state.file_t += late
+            state.pos += late
+
+    def _shift_time(self, output: AxisArray) -> AxisArray:
+        """Move a message from the file's times to this pass's."""
+        shift = self._state.time_shift
+        if not shift:
+            return output
+        axis = output.axes["time"]
+        if isinstance(axis, LinearAxis):
+            axis = replace(axis, offset=axis.offset + shift)
+        else:
+            axis = replace(axis, data=axis.data + shift)
+        return replace(output, axes={**output.axes, "time": axis})
 
     def _get_fs(self) -> float:
         """Return the effective sample rate (user-specified or auto-detected)."""
@@ -256,14 +318,18 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         # anything down, so a resume simply continues from file_t / sample_idx.
         if self.settings.playback_rate == 0.0:
             return None
+        if self._pass_done():
+            self._wrap()
         if self._state.is_event or self._state.has_timestamps:
             output = self._process_time_window(clock_tick)
         else:
             output = self._process_rate_only(clock_tick)
+        if output is not None:
+            output = self._shift_time(output)
         if output is not None and output.data.size:
             self._state.last = replace(output, segment=self._state.segment)
             return self._state.last
-        if self._state.last is not None and self._at_end():
+        if not self.settings.loop and self._state.last is not None and self._at_end():
             # Once, on the first empty tick after the stream's last sample. A gap emits no marker: the
             # data after it is the next segment. Empty outputs after it carry its segment.
             output, self._state.last = end_of_stream(self._state.last), None
@@ -291,12 +357,16 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         # so that wall-clock → file-time conversion honours the requested speed.
         if self.settings.n_time is not None:
             n_samples = self.settings.n_time
+            self._state.pos += n_samples / fs
         else:
             if clock_tick.gain == 0.0:
                 raise ValueError("Cannot use clock with gain=0 (AFAP) without specifying n_time")
             samples_float = fs * clock_tick.gain * self.settings.playback_rate + self._state.fractional_samples
             n_samples = int(samples_float + 1e-9)
             self._state.fractional_samples = samples_float - n_samples
+            self._state.pos += clock_tick.gain * self.settings.playback_rate
+            if self._pass_done():
+                n_samples += 1  # Rounding can leave the last sample behind; clipped below if not.
             if n_samples == 0:
                 return None
 
@@ -346,6 +416,9 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         t_start = self._state.file_t
         t_end = t_start + dt
         self._state.file_t = t_end
+        self._state.pos += dt
+        if self._pass_done():
+            t_end = float("inf")  # Nothing is left for a later window.
         if self._state.is_event or self._get_fs() == 0.0:
             return slicer.read_by_time(key, t_start, t_end, gap_tol=float("inf"))
 
