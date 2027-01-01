@@ -12,10 +12,13 @@ import numpy as np
 import pytest
 from conftest import CHANNEL_CONVERSION, CONVERSION, DECLARED_UNIT, MARKER_N, OFFSET, expected
 from ezmsg.util.messages.axisarray import AxisArray
+from ezmsg.util.messages.util import replace
 
 from ezmsg.nwb import (
     GAIN_ATTR,
+    OFFSET_ATTR,
     SCALING_ATTRS,
+    UNIT_ATTR,
     NWBScalingSettings,
     NWBScalingTransformer,
     NWBSlicer,
@@ -417,3 +420,91 @@ class TestRetargetOnUnitAlone:
 
         np.testing.assert_allclose(from_micro.data, np.ones((4, 2)) * 1e-6, rtol=1e-6)
         np.testing.assert_allclose(from_nano.data, np.ones((4, 2)) * 1e-9, rtol=1e-6)
+
+
+class TestScalingOnAnAxis:
+    """``ezmsg-sigproc``'s ``Concat`` moves the attrs its inputs disagree on onto
+    the axis it concatenated along. These build that by hand, so they run without
+    the ``sigproc`` extra; ``test_sigproc_interop.py`` does it for real."""
+
+    @staticmethod
+    def concatenated(fields: dict, data=None, axis="ch", **attrs) -> AxisArray:
+        columns = {"label": ["a", "b"], **fields}
+        columns = {k: np.array(v) for k, v in columns.items()}
+        table = np.empty(2, dtype=[(k, v.dtype) for k, v in columns.items()])
+        for k, v in columns.items():
+            table[k] = v
+        common = StreamScaling(1.0, 0.0, "volts", False, True).as_attrs()
+        return AxisArray(
+            data=np.full((4, 2), 2, dtype=np.int16) if data is None else data,
+            dims=["time", "ch"] if axis == "ch" else ["time", "ch", axis],
+            axes={
+                "time": AxisArray.LinearAxis.create_time_axis(fs=500.0),
+                axis: AxisArray.CoordinateAxis(data=table, dims=[axis]),
+            },
+            attrs={k: v for k, v in common.items() if k not in fields} | attrs,
+            key="Broadband",
+        )
+
+    def test_gain_and_offset_are_applied_per_channel_and_consumed(self):
+        msg = self.concatenated({GAIN_ATTR: [0.25, 0.5], OFFSET_ATTR: [0.0, 1.0]}, other="kept")
+        tx = NWBScalingTransformer(settings=NWBScalingSettings())
+        out = tx(msg)
+
+        np.testing.assert_array_equal(out.data, [[0.5, 2.0]] * 4)
+        assert out.data.dtype == np.float32
+        assert out.attrs == {"unit": "volts", "other": "kept"}
+        assert out.axes["ch"].data.dtype.names == ("label",)
+        assert list(out.axes["ch"].data["label"]) == ["a", "b"]
+        assert tx(out) is out, "a second pass must find nothing left to apply"
+
+    def test_an_axis_other_than_ch(self):
+        msg = self.concatenated({GAIN_ATTR: [0.25, 0.5]}, data=np.full((4, 3, 2), 2, dtype=np.int16), axis="probe")
+        out = NWBScalingTransformer(settings=NWBScalingSettings())(msg)
+
+        np.testing.assert_array_equal(out.data[0], [[0.5, 1.0]] * 3)
+
+    def test_different_units_stay_on_the_axis_until_a_target_is_given(self):
+        fields = {GAIN_ATTR: [0.25, 0.25e-6], UNIT_ATTR: ["uV", "volts"]}
+        out = NWBScalingTransformer(settings=NWBScalingSettings())(self.concatenated(fields))
+
+        assert "unit" not in out.attrs
+        assert list(out.axes["ch"].data["unit"]) == ["microvolts", "volts"]
+
+        # Asked for here or by a later stage, the result is the same.
+        target = NWBScalingSettings(target_unit="uV")
+        for msg in (out, self.concatenated(fields)):
+            converted = NWBScalingTransformer(settings=target)(msg)
+            np.testing.assert_allclose(converted.data, np.full((4, 2), 0.5), rtol=1e-6)
+            assert converted.attrs == {"unit": "microvolts"}
+            assert converted.axes["ch"].data.dtype.names == ("label",)
+
+    @pytest.mark.parametrize("missing", [np.nan, 0.0])
+    def test_a_channel_with_no_gain_is_refused(self, missing):
+        msg = self.concatenated({GAIN_ATTR: [0.25, missing]})
+        with pytest.raises(ValueError, match="1 of 2 elements"):
+            NWBScalingTransformer(settings=NWBScalingSettings())(msg)
+
+        out = NWBScalingTransformer(settings=NWBScalingSettings(scale_override=0.5))(msg)
+        np.testing.assert_array_equal(out.data, np.ones((4, 2)))
+
+    def test_a_unit_column_does_not_outrank_attrs(self):
+        msg = self.concatenated({"unit": ["mV", "mV"]}, **{GAIN_ATTR: 0.25})
+        out = NWBScalingTransformer(settings=NWBScalingSettings())(msg)
+
+        assert out.attrs["unit"] == "volts"
+        assert out.axes["ch"] is msg.axes["ch"]
+
+    def test_the_plan_follows_the_axis(self):
+        """``Concat`` sends fresh attrs with every message, and a channel
+        selection sends a new axis with the same attrs."""
+        tx = NWBScalingTransformer(settings=NWBScalingSettings())
+        msg = self.concatenated({GAIN_ATTR: [0.25, 0.5]})
+        tx(msg)
+        plan = tx.state.plans["Broadband"]
+        tx(self.concatenated({GAIN_ATTR: [0.25, 0.5]}))
+        assert tx.state.plans["Broadband"] is plan
+
+        ch = msg.axes["ch"]
+        flipped = replace(msg, axes={**msg.axes, "ch": replace(ch, data=ch.data[::-1])})
+        np.testing.assert_array_equal(tx(flipped).data[0], [1.0, 0.5])
