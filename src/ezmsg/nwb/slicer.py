@@ -83,6 +83,27 @@ def infer_nominal_rate(dts: np.ndarray) -> float:
     return 1.0 / period if period > 0.0 else 0.0
 
 
+def nominal_rate(series: pynwb.TimeSeries, times: typing.Any) -> float:
+    """A timestamped series' sample rate: the one stored with it, else inferred from *times*.
+
+    *times* is any run of its timestamps, read only when needed. 0.0 for a series with no
+    regular rate, such as markers.
+    """
+    if series.rate is not None:
+        return series.rate
+    if "rate" in series.timestamps.attrs:
+        return series.timestamps.attrs["rate"]
+    dts = np.diff(times[:])
+    if dts.size == 0:
+        return 0.0
+    variance = float(np.var(dts))
+    # ``np.var`` twice was two full passes to evaluate one ``or``; the second only ran
+    # when the first failed, but it ran on every irregular stream, which is the slow case.
+    if variance < 1e-3 or variance < 0.05 * interval_median(dts):
+        return infer_nominal_rate(dts)
+    return 0.0
+
+
 def find_gaps(timestamps: np.ndarray, gain: float, gap_tol: float) -> np.ndarray:
     """Indices ``i`` where a gap separates sample ``i`` from sample ``i + 1``.
 
@@ -503,23 +524,7 @@ class NWBSlicer:
             is_event_series = isinstance(child, pynwb.misc.AnnotationSeries)
 
             if has_timestamps:
-                # Determine nominal rate
-                if is_event_series:
-                    rate = 0.0
-                elif hasattr(child, "rate") and child.rate is not None:
-                    rate = child.rate
-                elif "rate" in child.timestamps.attrs:
-                    rate = child.timestamps.attrs["rate"]
-                else:
-                    dts = np.diff(child.timestamps[:])
-                    variance = float(np.var(dts))
-                    # ``np.var`` twice was two full passes to evaluate one
-                    # ``or``; the second only ran when the first failed, but it
-                    # ran on every irregular stream, which is the slow case.
-                    if variance < 1e-3 or variance < 0.05 * interval_median(dts):
-                        rate = infer_nominal_rate(dts)
-                    else:
-                        rate = 0.0
+                rate = 0.0 if is_event_series else nominal_rate(child, child.timestamps)
 
                 t0_val = child.timestamps[0]
                 start_time = min(start_time, self._ts_off + t0_val)
@@ -930,7 +935,9 @@ class NWBSlicer:
                 continue
             # The tail alone gives the sample period: no need to read every timestamp.
             tail = np.asarray(series.timestamps[max(0, n - 1024) : n], dtype=float)
-            ends.append(float(tail[-1]) + (float(np.median(np.diff(tail))) if n > 1 else 0.0))
+            # No rate means no sample duration to add: the intervals are just waits between markers.
+            rate = nominal_rate(series, tail)
+            ends.append(float(tail[-1]) + (1.0 / rate if rate else 0.0))
         if not ends:
             ends = [float(times[-1]) for times in self._event_times()]
         return max(ends, default=0.0)

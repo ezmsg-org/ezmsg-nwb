@@ -34,7 +34,7 @@ def loop_nwb_path(tmp_path_factory):
             series("Short", ts[:50]),
             series("Late", 1.0 + ts[:60]),
             series("Gap", gap),
-            series("Irregular", np.array([0.05, 0.06, 0.07, 1.7])),
+            series("Irregular", np.array([0.05, 0.06, 0.9, 1.7])),
             TimeSeries(name="Rate", data=_index_data(60), unit="V", rate=30.0, starting_time=0.0, description="d"),
             # The last one is past the end of the sampled data.
             AnnotationSeries(name="Marks", data=["a", "b", "c"], timestamps=[0.1, 0.9, 2.6], description="d"),
