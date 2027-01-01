@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import typing
 import warnings
@@ -27,7 +28,11 @@ class NWBClockDrivenSettings(ClockDrivenSettings):
     reref_now: bool = False
     fs: float = 0.0  # 0 = auto-detect from file
     start_offset: float = 0.0
-    """Playback position (seconds from the stream's t0) at which to begin reading."""
+    """Playback position at which to begin reading, in seconds from the file's first sample.
+
+    The same origin for every stream, so units sharing a clock play the file's streams as
+    they were recorded: one that starts later in the file has no samples until then. At 0,
+    an event stream first sends any events from before the first sample."""
     playback_rate: float = 1.0
     """Multiplier applied to the clock-tick duration when advancing through the file.
 
@@ -39,9 +44,10 @@ class NWBClockDrivenSettings(ClockDrivenSettings):
     loop: bool = False
     """Start again when the file runs out, instead of ending the stream.
 
-    Playback wraps on the first tick after the longest stream in the file has ended,
+    Playback wraps on the first tick after all the sampled data in the file has ended,
     whichever stream this unit reads, so units sharing a clock, ``start_offset`` and
-    ``playback_rate`` stay aligned. A shorter stream has no samples until then. Each pass
+    ``playback_rate`` stay aligned. A stream that ends sooner has no samples until then,
+    and events from after the end are not sent. Each pass
     begins at ``start_offset`` (at 0 if that is past the end), as a new
     :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`, and its times carry on from
     the pass before rather than repeating the file's. No end-of-stream message is sent.
@@ -105,7 +111,11 @@ class NWBClockDrivenState(ClockDrivenState):
     sample_idx: int = 0
     n_total_samples: int = 0
     t0: float = 0.0  # Stream start time (file-relative, before ts_off)
-    file_t: float = 0.0  # Current playback position (file-relative, from stream t0)
+    file_start: float = 0.0  # Start of the earliest stream in the file, where playback position 0 is
+    file_t: float = 0.0  # Current playback position (file-relative)
+    read_from: float = 0.0
+    """Time-window streams: where the next window starts. ``file_t``, except that playback from
+    the beginning starts with everything the stream has up to there."""
     ts_idx: int | None = None
     """Timestamped streams: index of the next sample to emit. None after a seek,
     when it has to be looked up from ``file_t``."""
@@ -115,7 +125,7 @@ class NWBClockDrivenState(ClockDrivenState):
     last: AxisArray | None = None
     """The last message with samples, until the end-of-stream marker that follows it is sent."""
     pos: float = 0.0
-    """Seconds past t0 that the clock has reached. Unlike ``file_t`` it is not rounded to this
+    """Seconds past ``file_start`` that the clock has reached. Unlike ``file_t`` it is not rounded to this
     stream's samples and does not stop at its end, so sibling producers agree on it exactly."""
     pass_end: float | None = None
     """``pos`` when this pass ran out, while samples held back by a gap are still to be sent."""
@@ -193,6 +203,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
             self._state.is_event = False
             self._state.n_total_samples = 0
             self._state.t0 = 0.0
+            self._state.file_start = 0.0
             self._state.sample_idx = 0
             self._state.file_t = 0.0
             self._state.detected_fs = 0.0
@@ -225,6 +236,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self._state.template = info.template
         self._state.n_total_samples = info.n_samples
         self._state.t0 = info.t0
+        self._state.file_start = slicer.file_start
 
         # Auto-detect fs if not specified
         if self.settings.fs == 0.0:
@@ -243,12 +255,12 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self._state.fractional_samples = 0.0
         self._state.time_shift = 0.0
         if self.settings.loop:
-            slicer.longest_duration  # Cached; read it here, off the event loop.
+            slicer.file_end  # Cached; read it here, off the event loop.
         self._state.opened_offset = self.settings.start_offset
         self.seek(self._state.opened_offset)
 
     def seek(self, start_offset: float) -> None:
-        """Move the playback position to ``start_offset`` seconds past the stream's t0.
+        """Move the playback position to ``start_offset`` seconds past the file's first sample.
 
         Safe to call after ``_reset_state`` has run. The file is not reopened
         and no slicer state is torn down, so this is cheap enough to call
@@ -256,10 +268,13 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         """
         fs = self._state.detected_fs
         if fs > 0:
-            self._state.sample_idx = max(0, int(start_offset * fs))
+            # The first sample at or after the position. Negative until the stream starts.
+            into_stream = self._state.file_start + start_offset - self._state.t0
+            self._state.sample_idx = math.ceil(into_stream * fs - 1e-6)
         else:
             self._state.sample_idx = 0
-        self._state.file_t = self._state.t0 + start_offset
+        self._state.file_t = self._state.file_start + start_offset
+        self._state.read_from = self._state.file_t if start_offset > 0 else -math.inf
         self._state.pos = start_offset
         self._state.pass_end = None
         # What comes next does not continue what came before.
@@ -268,10 +283,13 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self._state.last = None
 
     def _pass_done(self) -> bool:
-        """Whether the clock has reached the end of the file's longest stream, with ``loop`` on."""
+        """Whether the clock has reached the end of the file's data, with ``loop`` on."""
         # The microsecond absorbs rounding in the sum of ticks. The tick that gets here reads
         # its stream to the end, so it costs no samples.
-        return self.settings.loop and self._state.pos + 1e-6 >= self._state.slicer.longest_duration
+        return self.settings.loop and self._state.pos + 1e-6 >= self._duration()
+
+    def _duration(self) -> float:
+        return self._state.slicer.file_end - self._state.file_start
 
     def _wrap(self) -> None:
         """Begin the next pass, unless a gap in the last window held samples back: those go first."""
@@ -281,7 +299,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         if state.ts_idx is not None and state.ts_idx < state.n_total_samples:
             return
         start = self.settings.start_offset
-        if start >= state.slicer.longest_duration:
+        if start >= self._duration():
             start = 0.0
         late = state.pos - state.pass_end
         state.time_shift += state.pass_end - start
@@ -289,7 +307,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self.seek(start)
         if late:
             # Siblings are already this far into the new pass. Catch up in this tick's chunk.
-            state.ts_idx = state.slicer.index_at(self.settings.stream_key, state.file_t)
+            state.ts_idx = state.slicer.index_at(self.settings.stream_key, state.read_from)
             state.file_t += late
             state.pos += late
 
@@ -371,10 +389,14 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
                 return None
 
         # Check bounds
-        start_idx = self._state.sample_idx
+        stop_idx = self._state.sample_idx + n_samples
+        if stop_idx <= 0:
+            self._state.sample_idx = stop_idx  # The stream starts later in the file.
+            return None
+        start_idx = max(0, self._state.sample_idx)
         if start_idx >= self._state.n_total_samples:
             return None
-        stop_idx = min(start_idx + n_samples, self._state.n_total_samples)
+        stop_idx = min(stop_idx, self._state.n_total_samples)
 
         output = self._state.slicer.read_by_index(self.settings.stream_key, start_idx, stop_idx)
 
@@ -413,12 +435,14 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
             dt = clock_tick.gain * self.settings.playback_rate
 
         key = self.settings.stream_key
-        t_start = self._state.file_t
-        t_end = t_start + dt
+        t_start = self._state.read_from
+        t_end = self._state.file_t + dt
         self._state.file_t = t_end
         self._state.pos += dt
         if self._pass_done():
-            t_end = float("inf")  # Nothing is left for a later window.
+            # Nothing is left for a later window. Events may go on past the end of the data.
+            t_end = max(t_end, math.nextafter(slicer.file_end, math.inf)) if self._state.is_event else math.inf
+        self._state.read_from = t_end
         if self._state.is_event or self._get_fs() == 0.0:
             return slicer.read_by_time(key, t_start, t_end, gap_tol=float("inf"))
 

@@ -62,9 +62,9 @@ def _times(outs):
 
 
 @pytest.mark.parametrize("key", ["Long", "Short", "LateGap", "Rate", "RateShort", "Marks"])
-def test_duration_is_the_files_whichever_stream_is_read(mixed_nwb_path, key):
+def test_bounds_are_the_files_whichever_stream_is_read(mixed_nwb_path, key):
     slicer = NWBSlicer(mixed_nwb_path, reference_clock=ReferenceClockType.UNKNOWN, stream_keys=[key])
-    assert slicer.longest_duration == pytest.approx(2.0)
+    assert (slicer.file_start, slicer.file_end) == pytest.approx((0.0, 2.0))
 
 
 @pytest.mark.parametrize("key, n", [("Long", 200), ("Short", 50), ("Rate", 60), ("RateShort", 20)])
