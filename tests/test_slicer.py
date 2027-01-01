@@ -500,3 +500,30 @@ def test_close_idempotent(slicer):
     """Calling close multiple times is safe."""
     slicer.close()
     slicer.close()  # Should not raise
+
+
+@pytest.mark.parametrize(
+    "times, end",
+    [
+        ([5.0, 65.0, 130.0, 190.0], 200.0),  # markers, about a minute apart: nothing follows the last
+        ([5.0, 65.0, 130.0, 203.0], 203.0),
+        ([203.0], 203.0),
+        (np.arange(2000) * 0.1 + 5.0, 205.0),  # samples: the last lasts one period
+    ],
+)
+def test_file_end_adds_a_sample_period_only_to_regular_streams(tmp_path, times, end):
+    from conftest import _index_data, _write_nwb
+    from pynwb import TimeSeries
+
+    path = _write_nwb(
+        tmp_path / "end.nwb",
+        [
+            TimeSeries(name="Signal", data=_index_data(2000), unit="V", rate=10.0, starting_time=0.0, description="d"),
+            TimeSeries(name="Other", data=_index_data(len(times)), unit="V", timestamps=times, description="d"),
+        ],
+        {},
+    )
+    for key in ("Signal", "Other"):
+        slicer = NWBSlicer(path, stream_keys=[key])
+        assert slicer.file_end == pytest.approx(end)
+        slicer.close()
