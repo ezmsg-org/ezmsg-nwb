@@ -906,30 +906,48 @@ class NWBSlicer:
         """Global stop time across all streams (with ts_off applied)."""
         return self._stop_time
 
-    @functools.cached_property
-    def longest_duration(self) -> float:
-        """Seconds from first sample to end of the longest stream in the file.
+    # The bounds of the whole file, whatever ``stream_keys`` asks for, and from stored values
+    # only, so readers of different streams agree on them exactly. Sampled data sets them: event
+    # tables can hold rows from long before it, or on another clock (see
+    # ``NWBSink.write_annotation``), and count only in a file with nothing else.
 
-        Covers every stream, whatever ``stream_keys`` asks for, and uses only what the
-        file stores, so readers of different streams get the same number.
-        """
-        durations = [0.0]
-        for table in self._all_intervals:
-            if table is not None and len(table):
-                durations.append(float(max(table.start_time[-1], table.stop_time[-1]) - table.start_time[0]))
-        for series in self._all_timeseries:
-            if series.name.endswith("_device_ts") or series.data.size == 0:
-                continue
+    @functools.cached_property
+    def file_start(self) -> float:
+        """File-relative time of the first sample of any stream in the file (before ts_off)."""
+        starts = [float(s.starting_time if s.timestamps is None else s.timestamps[0]) for s in self._sampled()]
+        if not starts:
+            starts = [float(times[0]) for times in self._event_times()]
+        return min(starts, default=0.0)
+
+    @functools.cached_property
+    def file_end(self) -> float:
+        """File-relative time at which the last stream in the file ends (before ts_off)."""
+        ends = []
+        for series in self._sampled():
+            n = series.data.shape[0]
             if series.timestamps is None:
-                durations.append(series.data.shape[0] / series.rate if series.rate else 0.0)
+                ends.append(float(series.starting_time) + (n / series.rate if series.rate else 0.0))
                 continue
             # The tail alone gives the sample period: no need to read every timestamp.
-            n = series.timestamps.shape[0]
-            tail = np.asarray(series.timestamps[max(0, n - 1024) :], dtype=float)
-            is_event = isinstance(series, pynwb.misc.AnnotationSeries)
-            period = 0.0 if is_event or n < 2 else float(np.median(np.diff(tail)))
-            durations.append(float(tail[-1]) - float(series.timestamps[0]) + period)
-        return max(d for d in durations if math.isfinite(d))
+            tail = np.asarray(series.timestamps[max(0, n - 1024) : n], dtype=float)
+            ends.append(float(tail[-1]) + (float(np.median(np.diff(tail))) if n > 1 else 0.0))
+        if not ends:
+            ends = [float(times[-1]) for times in self._event_times()]
+        return max(ends, default=0.0)
+
+    def _sampled(self) -> list[pynwb.TimeSeries]:
+        """Every non-empty series in the file but annotations and ``*_device_ts`` partners."""
+        return [
+            s
+            for s in self._all_timeseries
+            if s.data.size and not isinstance(s, pynwb.misc.AnnotationSeries) and not s.name.endswith("_device_ts")
+        ]
+
+    def _event_times(self) -> list[typing.Any]:
+        """Start times of every non-empty event stream in the file."""
+        times = [t.start_time for t in self._all_intervals if t is not None]
+        times += [s.timestamps for s in self._all_timeseries if isinstance(s, pynwb.misc.AnnotationSeries)]
+        return [t for t in times if len(t)]
 
     def get_stream_info(self, key: str) -> StreamInfo:
         """Return the StreamInfo for a given stream key."""
