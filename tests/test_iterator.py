@@ -604,9 +604,9 @@ def test_prefetch_runs_in_worker_thread(test_nwb_path, monkeypatch):
     seen_tids: list[int] = []
     real = iterator_mod._build_chunk_messages_static
 
-    def spy(slicer, streams, chunk_ix):
+    def spy(*args):
         seen_tids.append(threading.get_ident())
-        return real(slicer, streams, chunk_ix)
+        return real(*args)
 
     monkeypatch.setattr(iterator_mod, "_build_chunk_messages_static", spy)
 
@@ -726,7 +726,7 @@ def test_prefetch_end_sentinel_survives_slow_consumer():
 
     # n_chunks=0 -> the worker goes straight to the finally sentinel put; slicer
     # and streams are unused on that path.
-    worker = threading.Thread(target=_prefetch_worker, args=(None, {}, 0, q, stop), daemon=True)
+    worker = threading.Thread(target=_prefetch_worker, args=(None, {}, 0, None, q, stop), daemon=True)
     worker.start()
 
     # Free the slot only after the old fixed 1s put timeout would have elapsed,
