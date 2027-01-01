@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import queue
 import sys
@@ -91,6 +92,15 @@ class NWBIteratorSettings(ez.Settings):
     schema. See :mod:`~ezmsg.nwb.electrodes`."""
     storage_options: typing.Optional[dict] = None
     """fsspec options for a remote Zarr store (e.g. ``account_name`` for ``abfs://``)."""
+    loop: bool = False
+    """Start again when the file runs out, instead of ending the streams.
+
+    All streams wrap together once the sampled data in the file has ended, whichever of them
+    ``stream_keys`` selects, so they stay aligned. A stream that ends sooner has no samples
+    until then, and events from after the end are not sent. A pass lasts a whole number of
+    chunks. Each begins a new :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`, and
+    its times carry on from the pass before rather than repeating the file's. No
+    end-of-stream message is sent, and ``self_terminating`` has no effect."""
 
     def __post_init__(self) -> None:
         if self.gap_tol is not None:
@@ -100,6 +110,7 @@ class NWBIteratorSettings(ez.Settings):
 @processor_state
 class NWBIteratorState:
     n_chunks: int = 0
+    pass_dur: float | None = None
     chunk_ix: int = 0
     slicer: NWBSlicer | None = None
     streams: dict | None = None
@@ -113,8 +124,13 @@ def _build_chunk_messages_static(
     slicer: NWBSlicer,
     streams: dict,
     chunk_ix: int,
+    n_chunks: int,
+    pass_dur: float | None,
 ) -> list[AxisArray]:
     """Build the messages for ``chunk_ix`` from explicit slicer/streams refs.
+
+    ``pass_dur`` is the length of one pass in seconds, or None when not looping. When
+    looping, ``chunk_ix`` goes on counting past ``n_chunks`` into the passes that follow.
 
     Each stream's ``segment`` counter lives in its ``streams`` entry and is
     advanced here, so chunks must be built in order.
@@ -127,6 +143,11 @@ def _build_chunk_messages_static(
     against h5py's atexit close path (both contend for the file's phil lock).
     """
     ts_off = slicer.ts_off
+    wrapped = False
+    if pass_dur is not None:
+        pass_ix, chunk_ix = divmod(chunk_ix, n_chunks)
+        ts_off += pass_ix * pass_dur
+        wrapped = pass_ix > 0 and chunk_ix == 0
     out: list[AxisArray] = []
     for strm_name, strm_dict in streams.items():
         info = strm_dict["info"]
@@ -142,8 +163,15 @@ def _build_chunk_messages_static(
         if chunk_ix + 1 < len(chunk_offsets):
             stop_idx = chunk_offsets[chunk_ix + 1]
         else:
-            stop_idx = info.dset.shape[0]
+            stop_idx = strm_dict["n_samples"]
         template = info.template
+
+        if wrapped:
+            strm_dict["new_pass"] = True
+        if start_idx < stop_idx and strm_dict["new_pass"]:
+            # Not at the wrap itself: an empty message in a new segment reads as end-of-stream.
+            strm_dict["segment"] += 1
+            strm_dict["new_pass"] = False
 
         if info.is_event:
             if start_idx < stop_idx:
@@ -244,7 +272,7 @@ def _build_chunk_messages_static(
                         segment=strm_dict["segment"],
                     )
                 )
-        if start_idx < stop_idx and stop_idx >= info.dset.shape[0]:
+        if pass_dur is None and start_idx < stop_idx and stop_idx >= strm_dict["n_samples"]:
             # The stream's last sample. Later chunks' empty messages carry the marker's segment.
             out.append(end_of_stream(out[-1]))
             strm_dict["segment"] = out[-1].segment
@@ -255,6 +283,7 @@ def _prefetch_worker(
     slicer: NWBSlicer,
     streams: dict,
     n_chunks: int,
+    pass_dur: float | None,
     q: queue.Queue,
     stop: threading.Event,
 ) -> None:
@@ -264,10 +293,10 @@ def _prefetch_worker(
     worker down.
     """
     try:
-        for chunk_ix in range(n_chunks):
+        for chunk_ix in range(n_chunks) if pass_dur is None else itertools.count():
             if stop.is_set():
                 return
-            msgs = _build_chunk_messages_static(slicer, streams, chunk_ix)
+            msgs = _build_chunk_messages_static(slicer, streams, chunk_ix, n_chunks, pass_dur)
             # Block on a full queue, but wake periodically to honour stop.
             while not stop.is_set():
                 try:
@@ -312,7 +341,10 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
             # End-of-stream is signalled by _PREFETCH_END landing in the queue.
             # The flag below flips to True once the consumer has popped it.
             return self._prefetch_drained
-        return self._state.chunk_ix >= self._state.n_chunks
+        return self._out_of_chunks()
+
+    def _out_of_chunks(self) -> bool:
+        return self._state.pass_dur is None and self._state.chunk_ix >= self._state.n_chunks
 
     async def _areset_state(self) -> None:
         """Offload the slow ``NWBSlicer`` open and chunk-table build onto
@@ -331,6 +363,7 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
         self._next_segment = {k: d["segment"] + 1 for k, d in (self._state.streams or {}).items()}
 
         self._state.n_chunks = 0
+        self._state.pass_dur = None
         self._state.chunk_ix = 0
         self._state.streams = {}
         self._state.deque = deque()
@@ -376,10 +409,14 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
             )
 
         # Build per-stream chunk offset tables from slicer metadata
-        start_time = slicer.start_time
-        stop_time = slicer.stop_time
-        t_range = stop_time - start_time
-        n_chunks = int(np.ceil(t_range / self.settings.chunk_dur))
+        chunk_dur = self.settings.chunk_dur
+        if self.settings.loop:
+            n_chunks = max(1, int(np.ceil(self._file_duration(slicer) / chunk_dur - 1e-6)))
+            self._state.pass_dur = n_chunks * chunk_dur
+            chunk_boundaries = slicer.file_start + np.arange(n_chunks) * chunk_dur
+        else:
+            n_chunks = int(np.ceil((slicer.stop_time - slicer.start_time) / chunk_dur))
+            chunk_boundaries = slicer.start_time + np.arange(n_chunks) * chunk_dur - slicer.ts_off
 
         self._state.streams = {}
         for name in slicer.stream_names:
@@ -389,7 +426,6 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
             if info.is_event:
                 # Irregular event stream — find first sample index in each chunk.
                 timestamps = np.asarray(info.timestamps)
-                chunk_boundaries = start_time + np.arange(n_chunks) * self.settings.chunk_dur - slicer.ts_off
                 chunk_ix_offsets = np.searchsorted(timestamps, chunk_boundaries, side="left").astype(int)
             elif not hasattr(template.axes["time"], "gain") and info.timestamps is not None:
                 # Irregular stream with no usable rate that isn't a declared event
@@ -398,7 +434,6 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                 # timestamps directly, exactly as the event branch does. Reading
                 # ``.gain`` here is what crashed on any file containing one of these.
                 timestamps = np.asarray(info.timestamps)
-                chunk_boundaries = start_time + np.arange(n_chunks) * self.settings.chunk_dur - slicer.ts_off
                 chunk_ix_offsets = np.searchsorted(timestamps, chunk_boundaries, side="left").astype(int)
             else:
                 # Sample index at each GLOBAL chunk boundary, computed from the
@@ -412,7 +447,6 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                 # late-starting / early-ending stream simply contributes nothing
                 # to the chunks outside its span instead of being shifted.
                 gain = template.axes["time"].gain
-                chunk_boundaries = start_time + np.arange(n_chunks) * self.settings.chunk_dur - slicer.ts_off
                 # First sample at/after each boundary — ``searchsorted(side="left")``
                 # semantics on a regular grid, matching the event branch above.
                 # Use ceil, not round: round assigns a boundary to the nearest
@@ -424,17 +458,42 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                 chunk_ix_offsets = np.ceil(rel - 1e-6).astype(int)
                 chunk_ix_offsets = np.clip(chunk_ix_offsets, 0, info.dset.shape[0])
 
+            n_samples = info.dset.shape[0]
+            if self.settings.loop:
+                chunk_ix_offsets[0] = 0  # Events and dejittered samples can come before the file's start.
+                if info.is_event:
+                    n_samples = int(np.searchsorted(timestamps, slicer.file_end, side="right"))
+
             self._state.streams[name] = {
                 "info": info,
                 "chunk_offsets": chunk_ix_offsets,
+                "n_samples": n_samples,
+                "new_pass": False,
                 "segment": self._next_segment.get(name, 0),
             }
 
         self._state.n_chunks = n_chunks
 
+    @staticmethod
+    def _file_duration(slicer: NWBSlicer) -> float:
+        """Seconds from the first sample in the file to the end of the last.
+
+        Or the span of a selected stream if that is longer, as dejittering can make it by a
+        little: a shorter pass would send that stream's times backwards at the wrap.
+        """
+        duration = slicer.file_end - slicer.file_start
+        for name in slicer.stream_names:
+            info = slicer.get_stream_info(name)
+            if info.is_event or info.timestamps is None or not info.n_samples or name.endswith("_device_ts"):
+                continue
+            period = getattr(info.template.axes["time"], "gain", 0.0)
+            duration = max(duration, float(info.timestamps[-1]) - float(info.timestamps[0]) + period)
+        return duration
+
     def _build_chunk_messages(self, chunk_ix: int) -> list[AxisArray]:
         """Sync-side wrapper around :func:`_build_chunk_messages_static`."""
-        return _build_chunk_messages_static(self._state.slicer, self._state.streams, chunk_ix)
+        state = self._state
+        return _build_chunk_messages_static(state.slicer, state.streams, chunk_ix, state.n_chunks, state.pass_dur)
 
     def _chunk_step(self):
         """Sync path: build the next chunk and append to the deque."""
@@ -462,6 +521,7 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                 self._state.slicer,
                 self._state.streams,
                 self._state.n_chunks,
+                self._state.pass_dur,
                 self._state.prefetch_queue,
                 self._state.prefetch_stop,
             ),
@@ -524,7 +584,7 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                     self._cleanup_after_drain()
                     return None
             else:
-                if self._state.chunk_ix >= self._state.n_chunks:
+                if self._out_of_chunks():
                     self._cleanup_after_drain()
                     return None
                 self._chunk_step()
@@ -542,7 +602,7 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                     self._cleanup_after_drain()
                     return None
             else:
-                if self._state.chunk_ix >= self._state.n_chunks:
+                if self._out_of_chunks():
                     self._cleanup_after_drain()
                     return None
                 self._chunk_step()
