@@ -101,6 +101,17 @@ class NWBIteratorSettings(ez.Settings):
     chunks. Each begins a new :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`, and
     its times carry on from the pass before rather than repeating the file's. No
     end-of-stream message is sent, and ``self_terminating`` has no effect."""
+    skip_invalid_times: bool = False
+    """Do not send samples that fall inside the file's ``invalid_times`` intervals.
+
+    A skipped span looks like a gap: the samples after it keep their own times and start a
+    new :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`. Rate-only streams are
+    included. An interval that references particular series applies to those alone, any
+    other to every series. Events are always sent, as the event itself still happened."""
+    min_invalid_duration: float = 0.0
+    """With ``skip_invalid_times``, send the samples of invalid spans shorter than this many
+    seconds as usual, rather than resetting everything downstream for them. Spans that touch
+    or overlap count as one."""
 
     def __post_init__(self) -> None:
         if self.gap_tol is not None:
@@ -165,10 +176,11 @@ def _build_chunk_messages_static(
         else:
             stop_idx = strm_dict["n_samples"]
         template = info.template
+        runs = [] if info.is_event else slicer.runs(strm_name, start_idx, stop_idx)
 
         if wrapped:
             strm_dict["new_pass"] = True
-        if start_idx < stop_idx and strm_dict["new_pass"]:
+        if (start_idx < stop_idx if info.is_event else runs) and strm_dict["new_pass"]:
             # Not at the wrap itself: an empty message in a new segment reads as end-of-stream.
             strm_dict["segment"] += 1
             strm_dict["new_pass"] = False
@@ -197,77 +209,35 @@ def _build_chunk_messages_static(
             else:
                 out.append(replace(template, segment=strm_dict["segment"]))
         else:
-            out_data = info.dset[start_idx:stop_idx]
             time_axis = template.axes["time"]
+            out_data = info.dset[start_idx : runs[-1][1] if runs else start_idx]
+            # One more than the samples, so that an empty chunk is placed too.
+            times = None if info.timestamps is None else np.asarray(info.timestamps[start_idx : stop_idx + 1])
 
-            # Timestamped continuous stream on a regular LinearAxis: a single
-            # chunk that spans a gap in the explicit timestamps would emit a
-            # uniform time axis that misplaces every post-gap sample. Split it
-            # into gap-free runs, each anchored on its own first timestamp and
-            # each starting a new segment.
-            # Rate-only streams (no per-sample timestamps) and CoordinateAxis
-            # streams (no ``gain`` to compare against) keep the old single-chunk
-            # path.
-            if info.has_timestamps and info.timestamps is not None and hasattr(time_axis, "gain") and len(out_data):
-                ts_chunk = np.asarray(info.timestamps[start_idx:stop_idx])
-                # A start at 0 is a gap on the chunk boundary: a new segment, no split.
-                starts = (slicer.segment_starts(strm_name, start_idx, stop_idx) - start_idx).tolist()
-                bounds = sorted({0, *starts, ts_chunk.shape[0]})
-                for b0, b1 in zip(bounds[:-1], bounds[1:]):
-                    if b0 in starts:
-                        strm_dict["segment"] += 1
-                    out.append(
-                        replace(
-                            template,
-                            data=out_data[b0:b1],
-                            axes={
-                                **template.axes,
-                                "time": replace(time_axis, offset=ts_off + ts_chunk[b0]),
-                            },
-                            key=strm_name,
-                            segment=strm_dict["segment"],
-                        )
-                    )
-            elif not hasattr(time_axis, "gain") and info.timestamps is not None:
-                # No rate, so no uniform axis to slide an ``offset`` along; the
-                # ``replace(..., offset=...)`` below would raise on a
-                # CoordinateAxis. Carry the window's true timestamps instead.
-                out.append(
-                    replace(
-                        template,
-                        data=out_data,
-                        axes={
-                            **template.axes,
-                            "time": replace(
-                                time_axis,
-                                data=ts_off + np.asarray(info.timestamps[start_idx:stop_idx]),
-                            ),
-                        },
-                        key=strm_name,
-                        segment=strm_dict["segment"],
-                    )
-                )
-            else:
-                if info.timestamps is not None and start_idx < len(info.timestamps):
+            # A uniform time axis would misplace every sample after a gap, so each run
+            # between gaps or skipped spans is a message on its own first timestamp.
+            for start, stop, new_segment in runs or [(start_idx, start_idx, False)]:
+                if new_segment:
+                    strm_dict["segment"] += 1
+                a, b = start - start_idx, stop - start_idx
+                if times is not None and not hasattr(time_axis, "gain"):
+                    # No rate, so no uniform axis to slide an ``offset`` along: carry
+                    # the true timestamps instead.
+                    axis = replace(time_axis, data=ts_off + times[a:b])
+                elif times is not None and a < len(times):
                     # Explicit timestamps are already absolute (file-relative) times.
-                    chunk_t0 = info.timestamps[start_idx]
+                    axis = replace(time_axis, offset=ts_off + times[a])
                 else:
-                    # Rate-only: the absolute time of ``start_idx`` is the stream's
+                    # Rate-only: the absolute time of ``start`` is the stream's
                     # own start (``info.t0``) plus the within-stream offset. Omitting
                     # ``info.t0`` would label a late-starting stream as if it began
                     # at the file origin, mis-timing it against other streams.
-                    chunk_t0 = float(info.t0) + time_axis.gain * start_idx
+                    axis = replace(time_axis, offset=ts_off + float(info.t0) + time_axis.gain * start)
                 out.append(
                     replace(
                         template,
-                        data=out_data,
-                        axes={
-                            **template.axes,
-                            "time": replace(
-                                time_axis,
-                                offset=ts_off + chunk_t0,
-                            ),
-                        },
+                        data=out_data[a:b],
+                        axes={**template.axes, "time": axis},
                         key=strm_name,
                         segment=strm_dict["segment"],
                     )
@@ -393,6 +363,8 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
             structured_ch_axis=self.settings.structured_ch_axis,
             storage_options=self.settings.storage_options,
             gap_tolerance=self.settings.gap_tolerance,
+            skip_invalid_times=self.settings.skip_invalid_times,
+            min_invalid_duration=self.settings.min_invalid_duration,
         )
         self._state.slicer = slicer
 
@@ -459,7 +431,8 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
                 chunk_ix_offsets = np.ceil(rel - 1e-6).astype(int)
                 chunk_ix_offsets = np.clip(chunk_ix_offsets, 0, info.dset.shape[0])
 
-            n_samples = info.dset.shape[0]
+            n_samples = info.n_to_send
+            chunk_ix_offsets = np.minimum(chunk_ix_offsets, n_samples)
             if self.settings.loop:
                 chunk_ix_offsets[0] = 0  # Events and dejittered samples can come before the file's start.
                 if info.is_event:
