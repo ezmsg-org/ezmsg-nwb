@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from ezmsg.util.messages.axisarray import AxisArray
 from pynwb import NWBHDF5IO, NWBFile, TimeSeries
+from pynwb.event import EventsTable
 from pynwb.misc import AnnotationSeries
 
 from ezmsg.nwb import (
@@ -13,11 +14,11 @@ from ezmsg.nwb import (
     NWBClockDrivenProducer,
     NWBClockDrivenSettings,
     NWBIteratorSettings,
+    NWBSinkConsumer,
+    NWBSinkSettings,
     NWBSlicer,
     ReferenceClockType,
 )
-
-EventsTable = pytest.importorskip("pynwb.event", reason="requires pynwb 4").EventsTable
 
 START = datetime.datetime(2024, 1, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
 UNKNOWN = ReferenceClockType.UNKNOWN
@@ -152,3 +153,24 @@ def test_a_column_without_one_value_per_event_is_left_out(tmp_path):
     msg = NWBSlicer(path, reference_clock=UNKNOWN).read_by_time("Ragged", 0.0, 9.0)
     assert list(msg.axes["ch"].data) == ["annotation"]
     assert msg.data.tolist() == [["a"], ["b"]]
+
+
+def test_what_the_sink_writes_the_reader_plays(tmp_path):
+    """Annotations land in ``/events``, on the same clock as the samples around them."""
+    path = tmp_path / "sink.nwb"
+    sink = NWBSinkConsumer(settings=NWBSinkSettings(filepath=path, inc_clock=UNKNOWN))
+    for i in range(3):
+        sink._process(
+            AxisArray(
+                np.zeros((100, 2)),
+                dims=["time", "ch"],
+                axes={"time": AxisArray.TimeAxis(fs=100.0, offset=i)},
+                key="sig",
+            )
+        )
+        sink.write_annotation("notes", timestamp=i + 0.5, data=f"é{i}")
+    sink.close()
+
+    slicer = NWBSlicer(path, reference_clock=UNKNOWN)
+    assert set(slicer.stream_names) == {"sig", "notes"}
+    assert _events(_iterate(path, chunk_dur=1.0), "notes") == [(0.5, ["é0"]), (1.5, ["é1"]), (2.5, ["é2"])]

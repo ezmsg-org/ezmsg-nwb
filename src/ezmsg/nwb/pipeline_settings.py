@@ -2,7 +2,7 @@
 
 Phase 2 of the pipeline-settings story. Where the generic :class:`NWBSink`
 lands :class:`PipelineSettingsEvent` messages in a JSON-encoded
-``AnnotationSeries`` (one string column, fixed schema), this subclass
+``EventsTable`` (one string column, fixed schema), this subclass
 projects each event's ``structured_value`` into a
 ``pynwb.epoch.TimeIntervals`` table named ``pipeline_settings`` with one
 column per dotted-key path. Columns get their values' native dtypes, so
@@ -540,7 +540,7 @@ class NWBPipelineSettingsSinkConsumer(NWBSinkConsumer):
         for key in ["epochs", "trials"]:
             if hasattr(nwbfile, key) and getattr(nwbfile, key) is not None:
                 b_delete = b_delete and len(getattr(nwbfile, key)) == 1  # EZNWB-START
-        if state.annotation_ts and any(len(ts) > 0 for ts in state.annotation_ts.values()):
+        if nwbfile.events:
             b_delete = False
         # A populated pipeline-settings table is also "content".
         settings_table = self._get_settings_table()
@@ -550,8 +550,6 @@ class NWBPipelineSettingsSinkConsumer(NWBSinkConsumer):
         state.nwbfile = None
         state.io = None
         state.series = {}
-        state.annotation_data = {}
-        state.annotation_ts = {}
         state.settings_columns = []
         state.settings_state = {}
         state.settings_prev_component = "__init__"
@@ -579,7 +577,7 @@ class NWBPipelineSettingsSink(NWBSink):
     ``NWBSink``'s data-recording behaviour; replaces ``on_annotation`` so
     only :class:`PipelineSettingsEvent` traffic on ``INPUT_ANNOTATION``
     is consumed (other annotation-shaped messages are silently dropped —
-    use :class:`NWBSink` directly if you need the JSON-AnnotationSeries
+    use :class:`NWBSink` directly if you need the JSON-``EventsTable``
     fallback).
     """
 

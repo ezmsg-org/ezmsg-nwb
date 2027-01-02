@@ -50,6 +50,20 @@ from ezmsg.nwb import NWBIteratorUnit, NWBSink
 
 For general ezmsg tutorials and guides, visit [ezmsg.org](https://www.ezmsg.org).
 
+### Annotations
+
+Messages sent to `NWBSink.INPUT_ANNOTATION` are written to an `EventsTable` in the
+file's `/events` group, one table per `table_name`, with `timestamp` and
+`annotation` columns:
+
+```python
+nwbfile.events["settings_annotations"].to_dataframe()
+```
+
+Earlier versions wrote an `AnnotationSeries`, found at `nwbfile.acquisition[table_name]`.
+The readers in this package play both, but the channel layout differs: a row of an
+`EventsTable` has a `ch` dimension and a value from an `AnnotationSeries` does not.
+
 ### Pipeline settings table
 
 When `NWBSink` is used inside an `ez.run` pipeline (with `ezmsg>=3.9.0`), it

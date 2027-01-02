@@ -479,8 +479,7 @@ class NWBSlicer:
         all_timeseries = deduped
         self._all_timeseries = [ts for _, ts in all_timeseries]
         self._all_intervals = list((time_intervals or {}).values())
-        # ``/events`` needs NWB schema 2.10 (pynwb 4).
-        self._all_events = list((getattr(nwbfile, "events", None) or {}).values())
+        self._all_events = list(nwbfile.events.values())
 
         # Names repeat across groups -- a table in ``/events`` and an older ``AnnotationSeries`` in
         # ``/acquisition``. The other stream keeps the bare name, which is what finds it today.

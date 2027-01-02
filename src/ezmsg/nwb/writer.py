@@ -84,6 +84,7 @@ import ezmsg.core as ez
 import h5py
 import numpy as np
 import pynwb
+import pynwb.event
 from ezmsg.baseproc import BaseConsumerUnit, BaseStatefulConsumer, processor_state
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
@@ -160,12 +161,6 @@ class NWBSinkState:
     series: typing.Optional[typing.Dict[str, SeriesState]] = None
     start_timestamp: float = 0.0
     split_count: int = 0
-    # Per-file map of annotation-series name → its h5py string dataset.
-    # Reset on every ``_reset_state`` so a fresh file starts empty; the
-    # entry is created on first sight of each ``table_name`` in an
-    # incoming annotation row.
-    annotation_data: typing.Optional[typing.Dict[str, typing.Any]] = None
-    annotation_ts: typing.Optional[typing.Dict[str, typing.Any]] = None
 
 
 class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkState]):
@@ -224,8 +219,6 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
         self._state.series = {}
         self._state.start_timestamp = 0.0
         self._state.split_count = 0
-        self._state.annotation_data = {}
-        self._state.annotation_ts = {}
 
         self._check_filepath()
         self._nwb_create_or_fail()
@@ -652,7 +645,7 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
                 b_delete = b_delete and len(getattr(nwbfile, key)) == 1  # EZNWB-START
         # Annotation rows are also "content" — keep the file even if no
         # acquisition data was written.
-        if state.annotation_ts and any(len(ts) > 0 for ts in state.annotation_ts.values()):
+        if nwbfile.events:
             b_delete = False
         # empty file is the intended artifact even if no data was streamed.
         if self.settings.expected_series is not None:
@@ -661,8 +654,6 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
         state.nwbfile = None
         state.io = None
         state.series = {}
-        state.annotation_data = {}
-        state.annotation_ts = {}
         if log:
             ez.logger.info(f"Closed file at {src_str}")
         if b_delete:
@@ -833,19 +824,6 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
                     ss.data = series.data
                     ss.ts = series.timestamps
 
-        # Annotation series datasets share the same file handle; reopen
-        # invalidates them, so refresh from the live nwbfile.
-        if self._state.annotation_data is not None:
-            for name in list(self._state.annotation_data.keys()):
-                if name in self._state.nwbfile.acquisition:
-                    series = self._state.nwbfile.acquisition[name]
-                    self._state.annotation_data[name] = (
-                        series.data.dataset if isinstance(series.data, H5DataIO) else series.data
-                    )
-                    self._state.annotation_ts[name] = (
-                        series.timestamps.dataset if isinstance(series.timestamps, H5DataIO) else series.timestamps
-                    )
-
     def _append_events(
         self,
         key: str,
@@ -858,59 +836,17 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
             fun(start_time=ev_t, stop_time=ev_t + 0, **{"label": ",".join(ev_str)})
 
     # ------------------------------------------------------------------
-    # Annotation series writer
+    # Annotation writer
     #
     # The unit's ``INPUT_ANNOTATION`` subscriber forwards anything with a
     # ``flatten_for_table()`` method (e.g. ``PipelineSettingsEvent``) to
-    # ``write_annotation``. Each row becomes one entry in a per-file
-    # ``pynwb.misc.AnnotationSeries`` named after ``msg.table_name``,
-    # auto-created on first sight and appended to thereafter.
+    # ``write_annotation``. Each row becomes one event in a per-file
+    # ``pynwb.event.EventsTable`` named after ``msg.table_name``, created
+    # on first sight and appended to thereafter.
     # ------------------------------------------------------------------
 
-    def _prep_annotation_series(self, name: str, description: str = "") -> None:
-        """Create an empty appendable ``AnnotationSeries`` and stash its datasets."""
-        if self._state.annotation_data is None:
-            self._state.annotation_data = {}
-            self._state.annotation_ts = {}
-        if name in self._state.annotation_data:
-            return
-
-        nwbfile = self._state.nwbfile
-        if nwbfile is None:
-            raise RuntimeError("Cannot prepare annotation series before NWB file is open.")
-
-        dataio = H5DataIO(
-            data=np.array([], dtype=h5py.string_dtype()),
-            maxshape=(None,),
-            chunks=True,
-        )
-        tsio = H5DataIO(
-            shape=(0,),
-            dtype=np.float64,
-            maxshape=(None,),
-            fillvalue=np.nan,
-        )
-        series = pynwb.misc.AnnotationSeries(
-            name=name,
-            data=dataio,
-            timestamps=tsio,
-            description=description or f"Annotations written by NWBSink to '{name}'",
-        )
-        nwbfile.add_acquisition(series)
-
-        # Flush + reopen to materialize h5py datasets we can append to.
-        self._flush_io(reopen=True)
-
-        live_series = self._state.nwbfile.acquisition[name]
-        data_ds = live_series.data.dataset if isinstance(live_series.data, H5DataIO) else live_series.data
-        ts_ds = (
-            live_series.timestamps.dataset if isinstance(live_series.timestamps, H5DataIO) else live_series.timestamps
-        )
-        self._state.annotation_data[name] = data_ds
-        self._state.annotation_ts[name] = ts_ds
-
     def write_annotation(self, table_name: str, timestamp: float, data: str) -> None:
-        """Append one row to the named ``AnnotationSeries``, creating it if needed.
+        """Append one row to the named ``EventsTable`` in ``/events``, creating it if needed.
 
         ``timestamp`` is wall-clock seconds. The value stored in the file is
         ``timestamp - start_timestamp`` once a data message has set
@@ -926,20 +862,28 @@ class NWBSinkConsumer(BaseStatefulConsumer[NWBSinkSettings, AxisArray, NWBSinkSt
             if self._state.io is None:
                 # File closed (between reset and first message); silently drop.
                 return
-            if self._state.annotation_data is None or table_name not in self._state.annotation_data:
-                self._prep_annotation_series(table_name)
-
             if self._state.start_timestamp != 0.0:
                 relative_ts = float(timestamp) - self._state.start_timestamp
             else:
                 relative_ts = float(timestamp)
 
-            data_ds = self._state.annotation_data[table_name]
-            ts_ds = self._state.annotation_ts[table_name]
-            data_ds.resize(len(data_ds) + 1, axis=0)
-            data_ds[-1] = data
-            ts_ds.resize(len(ts_ds) + 1, axis=0)
-            ts_ds[-1] = relative_ts
+            # Looked up each time: ``_flush_io`` swaps the live file, and its tables, out from under us.
+            nwbfile = self._state.nwbfile
+            if table_name in nwbfile.events:
+                nwbfile.events[table_name].add_event(timestamp=relative_ts, annotation=data)
+                return
+            table = pynwb.event.EventsTable(
+                name=table_name,
+                description=f"Annotations written by NWBSink to '{table_name}'",
+                source_description=f"ezmsg messages with table_name '{table_name}'",
+            )
+            # The first row gives the columns their types.
+            table.add_event(timestamp=relative_ts, annotation=data)
+            for col in (table.id, *table.columns):
+                col.set_data_io(H5DataIO, {"maxshape": (None,), "chunks": (1024,)})
+            nwbfile.add_events_table(table)
+            # Flush + reopen to materialize datasets we can append to.
+            self._flush_io(reopen=True)
 
     def _prep_event_io(self):
         """
@@ -1140,7 +1084,7 @@ class NWBSink(BaseConsumerUnit[NWBSinkSettings, AxisArray, NWBSinkConsumer]):
 
     @ez.subscriber(INPUT_ANNOTATION)
     async def on_annotation(self, msg: typing.Any) -> None:
-        """Append one row to the per-table ``AnnotationSeries`` named by ``msg.table_name``.
+        """Append one row to the per-table ``EventsTable`` named by ``msg.table_name``.
 
         Ignores messages that don't quack like an ``NWBPointRow`` so other
         traffic on this stream (if any) doesn't crash the sink. Any exception
