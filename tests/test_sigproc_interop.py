@@ -80,25 +80,38 @@ def test_a_promoted_gain_is_applied_per_channel():
     assert GAIN_ATTR not in out.axes["ch"].data.dtype.names
 
 
-def test_a_third_stream_concat_drops_the_gain_of_is_refused():
-    """Concat keeps the axis field the first two share and drops the third's attr."""
+def test_a_third_stream_is_scaled_or_refused():
+    """Concat used to drop the third stream's gain, leaving 0 (ezmsg-sigproc#307). That has to be
+    refused; a Concat that keeps the gain has it applied."""
     from ezmsg.nwb.convert import NWBScalingSettings, NWBScalingTransformer
 
-    out = concatenate(concatenate(message(0.25, "a"), message(0.50, "b")), message(0.75, "c"))
-    with pytest.raises(ValueError, match="2 of 6 elements"):
-        NWBScalingTransformer(NWBScalingSettings())(out)
+    a, b, c = message(0.25, "a"), message(0.50, "b"), message(0.75, "c")
+    for m in (a, b, c):
+        m.data += 4
+    joined = concatenate(concatenate(a, b), c)
+    scale = NWBScalingTransformer(NWBScalingSettings())
+    if joined.axes["ch"].data[GAIN_ATTR][-1] == 0:
+        with pytest.raises(ValueError, match="2 of 6 elements"):
+            scale(joined)
+    else:
+        np.testing.assert_array_equal(scale(joined).data[0], [1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
 
 
-def test_an_equal_vector_gain_is_kept_as_an_attr():
+def test_an_equal_vector_gain_is_never_applied_by_position():
     """ezmsg-sigproc 3.13 keeps a non-scalar attr when both inputs hold equal
     values. A vector gain only exists when a file's channel_conversion entries
     differ -- uniform ones collapse to a scalar in ``resolve_scaling``.
 
     The kept gain still has one entry per input channel, not per output channel,
-    so ``NWBScalingTransformer`` refuses it rather than scale by position."""
+    so ``NWBScalingTransformer`` refuses it rather than scale by position. Later
+    versions of Concat refuse it themselves (ezmsg-sigproc#284)."""
     from ezmsg.nwb.convert import NWBScalingSettings, NWBScalingTransformer
 
-    out = concatenate(message(np.array([0.25, 0.50]), "a"), message(np.array([0.25, 0.50]), "b"))
+    try:
+        out = concatenate(message(np.array([0.25, 0.50]), "a"), message(np.array([0.25, 0.50]), "b"))
+    except ValueError as e:
+        assert "one entry per 'ch' element" in str(e)
+        return
 
     assert out.data.shape == (10, 4)
     np.testing.assert_array_equal(out.attrs[GAIN_ATTR], [0.25, 0.50])
