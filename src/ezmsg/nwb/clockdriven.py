@@ -95,6 +95,21 @@ class NWBClockDrivenSettings(ClockDrivenSettings):
     schema. See :mod:`~ezmsg.nwb.electrodes`."""
     storage_options: typing.Optional[dict] = None
     """fsspec options for a remote Zarr store (e.g. ``account_name`` for ``abfs://``)."""
+    skip_invalid_times: bool = False
+    """Do not send samples that fall inside the file's ``invalid_times`` intervals.
+
+    A skipped span looks like a gap: the samples after it keep their own times and start a
+    new :attr:`~ezmsg.util.messages.axisarray.AxisArray.segment`. Rate-only streams are
+    included. An interval that references particular series applies to those alone, any
+    other to every series. Events are always sent, as the event itself still happened."""
+    min_invalid_duration: float = 0.0
+    """With ``skip_invalid_times``, send the samples of invalid spans shorter than this many
+    seconds as usual, rather than resetting everything downstream for them. Spans that touch
+    or overlap count as one.
+
+    A tick's message stops at a skipped span, as at a gap, and the samples after it wait for
+    the next tick. Spans that come faster than the ticks leave this reader behind the others
+    on its clock, so raise this if they do."""
 
     def __post_init__(self) -> None:
         if self.gap_tol is not None:
@@ -118,10 +133,14 @@ class NWBClockDrivenState(ClockDrivenState):
     the beginning starts with everything the stream has up to there."""
     ts_idx: int | None = None
     """Timestamped streams: index of the next sample to emit. None after a seek,
-    when it has to be looked up from ``file_t``."""
+    when it has to be looked up from ``file_t``. Rate-only streams: the same, but only while
+    samples are held back by a skipped span; otherwise None, and ``sample_idx`` is next."""
     segment: int = -1
     """Counter for the output ``segment``; the seek on opening the file makes it 0. Never rewound,
     so a seek or a reopened file cannot repeat the previous number."""
+    sent_segment: int = 0
+    """The ``segment`` of the last message sent. Empty ones repeat it: one that changed it would
+    read as end-of-stream."""
     last: AxisArray | None = None
     """The last message with samples, until the end-of-stream marker that follows it is sent."""
     pos: float = 0.0
@@ -227,6 +246,8 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
             structured_ch_axis=self.settings.structured_ch_axis,
             storage_options=self.settings.storage_options,
             gap_tolerance=self.settings.gap_tolerance,
+            skip_invalid_times=self.settings.skip_invalid_times,
+            min_invalid_duration=self.settings.min_invalid_duration,
         )
         self._state.slicer = slicer
 
@@ -234,7 +255,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self._state.has_timestamps = info.has_timestamps and not info.is_event
         self._state.is_event = info.is_event
         self._state.template = info.template
-        self._state.n_total_samples = info.n_samples
+        self._state.n_total_samples = info.n_to_send
         self._state.t0 = info.t0
         self._state.file_start = slicer.file_start
 
@@ -307,7 +328,13 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         self.seek(start)
         if late:
             # Siblings are already this far into the new pass. Catch up in this tick's chunk.
-            state.ts_idx = state.slicer.index_at(self.settings.stream_key, state.read_from)
+            if state.has_timestamps:
+                state.ts_idx = state.slicer.index_at(self.settings.stream_key, state.read_from)
+            else:
+                state.ts_idx = max(0, state.sample_idx)
+                samples = late * self._get_fs()
+                state.sample_idx += int(samples + 1e-9)
+                state.fractional_samples = samples - int(samples + 1e-9)
             state.file_t += late
             state.pos += late
 
@@ -345,22 +372,23 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         if output is not None:
             output = self._shift_time(output)
         if output is not None and output.data.size:
+            self._state.sent_segment = self._state.segment
             self._state.last = replace(output, segment=self._state.segment)
             return self._state.last
         if not self.settings.loop and self._state.last is not None and self._at_end():
             # Once, on the first empty tick after the stream's last sample. A gap emits no marker: the
             # data after it is the next segment. Empty outputs after it carry its segment.
             output, self._state.last = end_of_stream(self._state.last), None
-            self._state.segment = output.segment
+            self._state.segment = self._state.sent_segment = output.segment
             return output
-        return None if output is None else replace(output, segment=self._state.segment)
+        return None if output is None else replace(output, segment=self._state.sent_segment)
 
     def _at_end(self) -> bool:
         """Whether every sample of the stream has been read."""
         state = self._state
         if not (state.is_event or state.has_timestamps):
-            return state.sample_idx >= state.n_total_samples
-        if state.is_event or self._get_fs() == 0.0:
+            return state.sample_idx >= state.n_total_samples and state.ts_idx is None
+        if state.is_event:
             return state.file_t > state.slicer.get_stream_info(self.settings.stream_key).timestamps[-1]
         return state.ts_idx is not None and state.ts_idx >= state.n_total_samples
 
@@ -393,21 +421,33 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         if stop_idx <= 0:
             self._state.sample_idx = stop_idx  # The stream starts later in the file.
             return None
-        start_idx = max(0, self._state.sample_idx)
+        start_idx = max(0, self._state.sample_idx) if self._state.ts_idx is None else self._state.ts_idx
         if start_idx >= self._state.n_total_samples:
+            self._state.ts_idx = None
             return None
         stop_idx = min(stop_idx, self._state.n_total_samples)
 
-        output = self._state.slicer.read_by_index(self.settings.stream_key, start_idx, stop_idx)
-
+        output, next_idx = self._read_run(start_idx, stop_idx)
+        self._state.ts_idx = next_idx if next_idx < stop_idx else None
         self._state.sample_idx = stop_idx
         # Keep file_t in sync so a mid-stream switch to a time-window
         # strategy (via settings hot-update) picks up where we left off.
         if fs > 0:
             self._state.file_t = self._state.t0 + stop_idx / fs
-        self._state.counter += stop_idx - start_idx
+        self._state.counter += output.data.shape[0]
 
         return output
+
+    def _read_run(self, start: int, stop: int) -> tuple[AxisArray, int]:
+        """The first unbroken run of samples in ``[start, stop)``, and the index to read from next.
+
+        That is short of ``stop`` when the run ended at a gap or a skipped span with more after it.
+        """
+        runs = self._state.slicer.runs(self.settings.stream_key, start, stop)
+        next_idx = runs[1][0] if len(runs) > 1 else stop
+        first, last, new_segment = runs[0] if runs else (start, start, False)
+        self._state.segment += new_segment
+        return self._state.slicer.read_by_index(self.settings.stream_key, first, last), next_idx
 
     def _process_time_window(self, clock_tick: LinearAxis) -> AxisArray | None:
         """Timestamped continuous or event streams: time-window extraction.
@@ -443,7 +483,7 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
             # Nothing is left for a later window. Events may go on past the end of the data.
             t_end = max(t_end, math.nextafter(slicer.file_end, math.inf)) if self._state.is_event else math.inf
         self._state.read_from = t_end
-        if self._state.is_event or self._get_fs() == 0.0:
+        if self._state.is_event:
             return slicer.read_by_time(key, t_start, t_end, gap_tol=float("inf"))
 
         # Continue from where the last tick stopped, which is short of its window's
@@ -451,15 +491,8 @@ class NWBClockDrivenProducer(BaseClockDrivenProducer[NWBClockDrivenSettings, NWB
         start = self._state.ts_idx
         if start is None:
             start = slicer.index_at(key, t_start)
-        stop = slicer.stop_index(key, start, t_end)
-        starts = slicer.segment_starts(key, start, stop)
-        if starts.size and starts[0] == start:
-            self._state.segment += 1
-            starts = starts[1:]
-        if starts.size:
-            stop = int(starts[0])
-        self._state.ts_idx = stop
-        return slicer.read_by_index(key, start, stop)
+        output, self._state.ts_idx = self._read_run(start, slicer.stop_index(key, start, t_end))
+        return output
 
     def _produce(self, n_samples: int, time_axis: LinearAxis) -> AxisArray:
         # Required by ABC but we override _process directly

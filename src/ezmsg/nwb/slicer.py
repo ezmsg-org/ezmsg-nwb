@@ -167,6 +167,10 @@ class StreamInfo:
     already found them all. None means look chunk by chunk
     (see :meth:`NWBSlicer.segment_starts`)."""
 
+    skipped: typing.Optional[np.ndarray] = None
+    """``[start, stop)`` sample indices inside ``invalid_times``, one row per run, in order.
+    None when nothing is skipped (see :meth:`NWBSlicer.runs`)."""
+
     table_ref: typing.Any = None
     """Reference to the interval or events table, for a stream that comes from one."""
 
@@ -180,6 +184,13 @@ class StreamInfo:
     ``nwb_scaling_*`` attrs. None only for text streams, which have no scaling
     to describe.
     """
+
+    @property
+    def n_to_send(self) -> int:
+        """Where the samples to send end: ``n_samples``, less a skipped span that runs to the end."""
+        if self.skipped is not None and self.skipped[-1, 1] == self.n_samples:
+            return int(self.skipped[-1, 0])
+        return self.n_samples
 
 
 def _extract_timeseries_from_container(container, address: str | None = None) -> list[tuple[str, pynwb.TimeSeries]]:
@@ -335,6 +346,13 @@ class NWBSlicer:
             electrodes column follows those fields under its own name. A series
             without electrodes takes its fields from a ``<name>_channels`` table
             beside it, one field per column. See :mod:`~ezmsg.nwb.electrodes`.
+        skip_invalid_times: Leave samples inside the file's ``invalid_times`` out of
+            :meth:`runs`, which the readers go by. A row that references series
+            applies to those alone, any other row to every series. Event streams
+            keep all their events. :meth:`read_by_index` and :meth:`read_by_time`
+            still read whatever they are asked for.
+        min_invalid_duration: Ignore invalid spans shorter than this, in seconds.
+            Spans that touch or overlap count as one.
     Note:
         Data comes back as the file stores it -- integer ADC counts, typically,
         not the unit the file declares. Every message carries what it takes to
@@ -365,6 +383,8 @@ class NWBSlicer:
         structured_ch_axis: bool = False,
         storage_options: typing.Optional[dict] = None,
         gap_tolerance: float = GAP_MIN_S,
+        skip_invalid_times: bool = False,
+        min_invalid_duration: float = 0.0,
     ):
         self._filepath = filepath
         self._storage_options = storage_options
@@ -379,6 +399,8 @@ class NWBSlicer:
         self._real_gap_threshold = real_gap_threshold
         self._gap_tolerance = gap_tolerance
         self._structured_ch_axis = structured_ch_axis
+        self._skip_invalid_times = skip_invalid_times
+        self._min_invalid_duration = min_invalid_duration
 
         self._io: typing.Any = None  # NWBHDF5IO, or NWBZarrIO for a Zarr store
         self._ts_off: float = 0.0
@@ -430,7 +452,8 @@ class NWBSlicer:
                 if table is not None and (self._stream_keys is None or attr in self._stream_keys):
                     start_time = min(start_time, self._ts_off + table.start_time[0])
                     stop_time = max(stop_time, self._ts_off + table.stop_time[-1])
-                    ch_labels = list(set(table.colnames) - {"start_time", "stop_time"})
+                    # A table of bare intervals, as ``invalid_times`` often is, still needs a payload.
+                    ch_labels = list(set(table.colnames) - {"start_time", "stop_time"}) or ["stop_time"]
                     # ``as_text_array``, not ``map(str, ...)``: an ASCII-declared
                     # column reads back as ``bytes``, and stringifying those gives
                     # the repr -- an event payload of "b'{\"cause\": ...}'" that no
@@ -523,6 +546,7 @@ class NWBSlicer:
             if isinstance(ts, pynwb.TimeSeries) and ts.name.endswith("_device_ts") and ts.timestamps is not None
         }
 
+        series: dict[str, pynwb.TimeSeries] = {}
         for address, child in all_timeseries:
             if type(child) is pynwb.misc.Units:
                 ez.logger.warning("Units found in NWB file. Not yet supported.")
@@ -687,6 +711,7 @@ class NWBSlicer:
                 table_ref=None,
                 scaling=scaling,
             )
+            series[matched_key] = child
             partner_ts = device_ts.get(f"{child.name}_device_ts")
             if has_timestamps and partner_ts is not None and partner_ts.shape[0] == child.data.shape[0]:
                 self._streams[matched_key].gap_times = partner_ts
@@ -695,6 +720,13 @@ class NWBSlicer:
         self._stop_time = stop_time
 
         self._apply_dejitter()
+
+        # After dejittering, so that the times compared are the ones the messages will carry.
+        if self._skip_invalid_times and nwbfile.invalid_times is not None:
+            for key, child in series.items():
+                info = self._streams.get(key)
+                if info is not None and not info.is_event:
+                    info.skipped = self._find_skipped(info, child, nwbfile.invalid_times)
 
         # Every message is a `replace` of its stream's template, so this one id per stream covers them all.
         # The scaling is in attrs, which compute_config_id ignores, but it is what the values mean.
@@ -1059,6 +1091,57 @@ class NWBSlicer:
             hi = min(info.n_samples, stop_idx + GAP_VERIFY_WIN)
             starts = find_real_gaps(np.asarray(times[lo:hi], dtype=float), period, threshold) + lo + 1
         return starts[(starts >= start_idx) & (starts < stop_idx)]
+
+    def _find_skipped(
+        self, info: StreamInfo, series: pynwb.TimeSeries, table: typing.Any
+    ) -> typing.Optional[np.ndarray]:
+        """The sample runs of one stream that fall in *table*'s intervals, or None if there are none."""
+        spans = np.column_stack([np.asarray(table[c].data[:], dtype=float) for c in ("start_time", "stop_time")])
+        if "timeseries" in table.colnames:
+            refs = [[ref.timeseries for ref in table["timeseries"][row]] for row in range(len(table))]
+            spans = spans[[not named or any(s is series for s in named) for named in refs]]
+        merged: list[list[float]] = []
+        for start, stop in spans[np.argsort(spans[:, 0], kind="stable")].tolist():
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], stop)
+            elif stop > start:
+                merged.append([start, stop])
+        spans = np.array([s for s in merged if s[1] - s[0] >= self._min_invalid_duration]).reshape(-1, 2)
+        if not len(spans):
+            return None
+        if info.timestamps is None:
+            # First sample at or after each time; the epsilon absorbs rounding, as in the iterator.
+            skipped = np.ceil((spans - float(info.t0)) * info.fs - 1e-6)
+            skipped = np.clip(skipped, 0, info.n_samples).astype(int)
+        else:
+            # Compared one by one: recorded timestamps can step backwards.
+            times = np.asarray(info.timestamps[:], dtype=float)
+            row = np.searchsorted(spans[:, 0], times, side="right") - 1
+            inside = (row >= 0) & (times < spans[row, 1])
+            skipped = np.flatnonzero(np.diff(inside, prepend=False, append=False)).reshape(-1, 2)
+        skipped = skipped[skipped[:, 0] < skipped[:, 1]]
+        return skipped if len(skipped) else None
+
+    def runs(self, stream_key: str, start_idx: int, stop_idx: int) -> list[tuple[int, int, bool]]:
+        """The unbroken runs of samples to send from ``[start_idx, stop_idx)``, in order.
+
+        Each is ``(start, stop, new_segment)``. Runs end at gaps (see :meth:`segment_starts`)
+        and at skipped ``invalid_times``, and what follows either begins a new segment.
+        """
+        pieces = [(start_idx, stop_idx)] if start_idx < stop_idx else []
+        starts = set(self.segment_starts(stream_key, start_idx, stop_idx).tolist())
+        skipped = self._streams[stream_key].skipped
+        if skipped is not None:
+            near = skipped[(skipped[:, 1] >= start_idx) & (skipped[:, 0] < stop_idx)]
+            # Nothing came before a span at the very start, so no segment ends there.
+            starts.update(near[near[:, 0] > 0, 1].tolist())
+            edges = [start_idx, *near.ravel().tolist(), stop_idx]
+            pieces = [(a, b) for a, b in zip(edges[::2], edges[1::2]) if a < b]
+        out = []
+        for a, b in pieces:
+            cuts = [a, *sorted(s for s in starts if a < s < b), b]
+            out += [(c, d, c in starts) for c, d in zip(cuts, cuts[1:])]
+        return out
 
     def index_at(self, stream_key: str, t: float) -> int:
         """Index of the first sample of a timestamped stream at or after file-relative time ``t``."""

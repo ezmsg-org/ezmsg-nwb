@@ -11,6 +11,7 @@ Key features:
 * **NWB Reader** - Stream data from NWB files (local or remote) as AxisArray messages
 * **NWB Writer** - Write incoming AxisArray streams to NWB files with automatic container management
 * **Looping playback** - `NWBClockDrivenUnit` and `NWBIteratorUnit` can replay a file continuously (`loop=True`), keeping its streams aligned
+* **Invalid times** - both readers can leave out the file's `invalid_times` (`skip_invalid_times=True`), starting a new segment after each span
 * **Flexible clock handling** - Support for system, monotonic, and unknown reference clocks
 * **Pipeline settings logging** - Automatically record every component's settings into a `pipeline_settings` intervals table inside the NWB file
 
