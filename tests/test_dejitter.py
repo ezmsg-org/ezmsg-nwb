@@ -1,6 +1,7 @@
 """Integration tests for read-time dejitter in NWBSlicer / NWBAxisArrayIterator."""
 
 import numpy as np
+import pytest
 from conftest import (
     DEJITTER_GAP_AT,
     DEJITTER_GAP_S,
@@ -10,6 +11,7 @@ from conftest import (
 
 from ezmsg.nwb.iterator import NWBAxisArrayIterator, NWBIteratorSettings
 from ezmsg.nwb.slicer import NWBSlicer
+from ezmsg.nwb.util import ReferenceClockType
 
 GAIN = 1.0 / DEJITTER_RATE
 
@@ -206,3 +208,46 @@ def test_the_cache_notices_a_replaced_file_without_a_stat(tmp_path, monkeypatch)
         s = NWBSlicer(path, stream_keys=["HUB"])
         assert abs(s.get_stream_info("HUB").timestamps[0] - converted[0] - shift) < 0.01
         s.close()
+
+
+def _break_up_the_pair(src, path, n_device):
+    """A copy whose partner has its own data, of *n_device* samples."""
+    import shutil
+
+    import h5py
+
+    shutil.copy(src, path)
+    with h5py.File(path, "a") as f:
+        partner = f["processing/ecephys/HUB_device_ts"]
+        data, stamps = partner["data"][:n_device], partner["timestamps"][:n_device]
+        attrs = {name: dict(partner[name].attrs) for name in ("data", "timestamps")}
+        for name, values in (("data", data), ("timestamps", stamps)):
+            del partner[name]
+            partner[name] = values
+            partner[name].attrs.update(attrs[name])
+    return path
+
+
+def test_a_partner_with_its_own_copy_of_the_data_still_counts(dejitter_nwb_path, tmp_path):
+    n = len(dejitter_timestamps()[0])
+    times = []
+    for path in (dejitter_nwb_path, _break_up_the_pair(dejitter_nwb_path, tmp_path / "copy.nwb", n)):
+        s = NWBSlicer(path, stream_keys=["HUB"], dejitter_cache=False)
+        times.append(s.get_stream_info("HUB").timestamps[:])
+        assert s.stream_names == ["HUB"]
+        s.close()
+    np.testing.assert_array_equal(times[1], times[0])
+
+
+@pytest.mark.parametrize("keys", [["HUB"], None])
+def test_a_partner_that_does_not_match_is_reported_and_kept_out(dejitter_nwb_path, tmp_path, keys, caplog):
+    """It is not listed unless asked for, and its epoch times do not stretch the file."""
+    truth, converted, _device = dejitter_timestamps()
+    path = _break_up_the_pair(dejitter_nwb_path, tmp_path / "short.nwb", len(truth) - 5)
+    with caplog.at_level("WARNING", logger="ezmsg"):
+        s = NWBSlicer(path, stream_keys=keys, reference_clock=ReferenceClockType.UNKNOWN, dejitter_cache=False)
+    assert "HUB: not dejittered" in caplog.text
+    assert ("HUB_device_ts" in s.stream_names) == (keys is None)
+    np.testing.assert_array_equal(s.get_stream_info("HUB").timestamps[:], converted)
+    assert s.stop_time < truth[-1] + 1
+    s.close()
