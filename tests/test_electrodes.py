@@ -111,7 +111,7 @@ def test_a_pin_column_gives_the_electrode_in_the_bank(pin):
     assert has_channel_metadata(table)
     ch = build_channel_axis(table, np.array([1, 0]))
     np.testing.assert_array_equal(ch["elec"], [4, 3])
-    assert ch.dtype == CHANNEL_DTYPE
+    assert ch.dtype == CHANNEL_DTYPE  # no ``pin`` field repeating ``elec``
 
 
 @pytest.mark.parametrize("name", ["term", "elec"])
@@ -126,6 +126,22 @@ def test_a_pin_that_is_not_a_number_is_only_an_extra_column():
     np.testing.assert_array_equal(ch["elec"], [0, 0])
     np.testing.assert_array_equal(ch["pin"], ["A3", "B4"])
     assert not has_channel_metadata(electrodes_table(pin=["A3", "B4"]))
+
+
+@pytest.mark.parametrize("other", [{}, {"bank": list("AABB")}])
+def test_another_devices_pin_names_do_not_hide_a_series_pin_numbers(other):
+    """Devices share one electrodes table, so only the series' own rows say what its pins are."""
+    table = electrodes_table(pin=["3", "4", "A3", "B4"], **other)
+    ch = build_channel_axis(table, np.array([1, 0]))
+    np.testing.assert_array_equal(ch["elec"], [4, 3])
+    assert "pin" not in ch.dtype.names
+    if other:
+        ch = build_channel_axis(table, np.array([2, 3]))
+        np.testing.assert_array_equal(ch["elec"], [0, 0])
+        np.testing.assert_array_equal(ch["pin"], ["A3", "B4"])
+    else:
+        with pytest.raises(ValueError, match="none of the columns"):
+            build_channel_axis(table, np.array([2, 3]))
 
 
 def test_array_identity_separates_connectors_and_headstages(mapped_nwb_path):
