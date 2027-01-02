@@ -221,6 +221,11 @@ class NWBScalingTransformer(BaseStatefulTransformer[NWBScalingSettings, AxisArra
     would cost more than it saved.
     """
 
+    # The check hashes the layout whenever ``config_id`` differs from the last message's, which
+    # with interleaved streams is nearly every message. Each plan already chains what it changes
+    # onto ``config_id``; a test holds it to that instead.
+    VERIFY_OUTPUT_CONFIG = False
+
     def _reset_state(self, message: AxisArray) -> None:
         plans = self._state.plans
         if plans is None or self._state.settings_ref is not self.settings:
