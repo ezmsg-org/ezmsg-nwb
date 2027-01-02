@@ -36,7 +36,7 @@ from .clockmodel import (
 )
 from .electrodes import _column_values, build_channel_axis, series_channel_axis
 from .scaling import StreamScaling, describe_stream_scaling, scaling_fingerprint
-from .util import ReferenceClockType, as_text, as_text_array, interval_median, is_zarr_array
+from .util import ReferenceClockType, as_text, as_text_array, interval_median
 
 # Default gap threshold as a fraction of the nominal sample period (1.5x period).
 # Sits between neural-data jitter (<~1.05x) and the smallest real gap (one dropped
@@ -792,27 +792,6 @@ class NWBSlicer:
 
     # --- Dejitter / clock reconstruction ---
 
-    @staticmethod
-    def _data_addr(dset: typing.Any) -> int | None:
-        """Object-header address of an h5py dataset, or None if unavailable.
-
-        Two streams whose ``data`` share an address are the same underlying
-        object (a hard link) -- here, the ``/acquisition`` copy and its
-        ``*_device_ts`` sibling in ``/processing`` are literally one dataset
-        re-timestamped, which is the reliable structural signal that a stream is
-        a re-timestamped fixed-rate acquisition. Non-datasets (materialized text
-        arrays) and any error yield None, so the caller falls back to the name
-        convention rather than crashing.
-        """
-        try:
-            if isinstance(dset, h5py.Dataset):
-                return int(h5py.h5o.get_info(dset.id).addr)
-            if is_zarr_array(dset):  # same store + path = same array (a resolved link)
-                return hash((str(dset.store), dset.path))
-        except Exception:
-            return None
-        return None
-
     def _file_signature(self) -> str:
         """Cache key for the source file: path + size + mtime (path only for
         remote URLs, which have no cheap stat)."""
@@ -828,10 +807,9 @@ class NWBSlicer:
     def _find_device_pairs(self) -> dict[str, str]:
         """Map each correctable converted stream to its ``*_device_ts`` partner.
 
-        A stream is correctable when a sibling named ``<key>_device_ts`` exists
-        and (when both expose an object address) the two share the same ``data``
-        object. When addresses are unavailable the name convention alone is
-        trusted; when addresses are available and differ, the pair is rejected.
+        A stream is correctable when a sibling named ``<key>_device_ts`` has as many
+        samples. Whether the two share one stored ``data`` is no guide: a copy of the
+        file, such as a Zarr export, may store it twice.
         """
         pairs: dict[str, str] = {}
         suffix = "_device_ts"
@@ -844,9 +822,8 @@ class NWBSlicer:
             dinfo = self._streams.get(dk)
             if dinfo is None or dinfo.timestamps is None:
                 continue
-            a = self._data_addr(info.dset)
-            b = self._data_addr(dinfo.dset)
-            if a is not None and b is not None and a != b:
+            if info.n_samples != dinfo.n_samples:
+                ez.logger.warning(f"{k}: not dejittered; {dk} has {dinfo.n_samples} samples, not {info.n_samples}")
                 continue
             pairs[k] = dk
         return pairs
@@ -896,9 +873,9 @@ class NWBSlicer:
         """
         if not self._dejitter:
             return
-        pairs = self._find_device_pairs()
-        if not pairs:
+        if not any(k.endswith("_device_ts") for k in self._streams):
             return
+        pairs = self._find_device_pairs()
 
         params = (DEFAULT_DEJITTER_METHOD, DEFAULT_DEJITTER_KNOTS, self._real_gap_threshold, self._gap_tolerance)
         file_signature = self._file_signature()
