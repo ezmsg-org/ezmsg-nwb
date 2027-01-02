@@ -450,7 +450,7 @@ def _make_writer_epochs_msg() -> AxisArray:
     )
 
 
-def test_writer_annotation_then_data_lands_in_acquisition(tmp_path):
+def test_writer_annotation_then_data_lands_in_events(tmp_path):
     """Annotations written before data should still materialize on close."""
     outpath = tmp_path / "ezmsg_nwb_annotation_then_data_test.nwb"
 
@@ -470,8 +470,8 @@ def test_writer_annotation_then_data_lands_in_acquisition(tmp_path):
 
     with NWBHDF5IO(outpath, "r") as io:
         nwbfile = io.read()
-        series = nwbfile.acquisition["settings_annotations"]
-        assert list(series.data[:]) == ['{"step": "init"}', '{"step": "running"}']
+        table = nwbfile.events["settings_annotations"]
+        assert list(table["annotation"].data[:]) == ['{"step": "init"}', '{"step": "running"}']
 
 
 def _find_free_port() -> int:
@@ -486,7 +486,7 @@ def _find_free_port() -> int:
 def test_writer_pipeline_settings_event_via_graph(tmp_path):
     """End-to-end: ``PipelineSettingsUnit`` publishes its session's settings
     snapshot through the graph and ``NWBSink`` lands the events in a
-    ``settings_annotations`` AnnotationSeries.
+    ``settings_annotations`` EventsTable.
 
     Uses the real producer (which opens a ``GraphContext`` against the
     running ``GraphServer``) so this exercises Phase 1 end-to-end rather
@@ -554,8 +554,8 @@ def test_writer_pipeline_settings_event_via_graph(tmp_path):
     assert outpath.exists()
     with NWBHDF5IO(str(outpath), "r") as io:
         nwbfile = io.read()
-        series = nwbfile.acquisition["settings_annotations"]
-        rows = [json.loads(s) for s in series.data[:]]
+        table = nwbfile.events["settings_annotations"]
+        rows = [json.loads(s) for s in table["annotation"].data[:]]
 
     # PipelineSettingsUnit emits one INITIAL row per in-scope component;
     # the session contains the Collection (SYSTEM) plus PUB + SINK + TERM.
@@ -633,7 +633,7 @@ def test_writer_pipeline_settings_updated_event_via_graph(tmp_path):
     """End-to-end: ``PipelineSettingsUnit`` emits an UPDATED event when a
     settings message is published into another unit's ``INPUT_SETTINGS``
     while the graph is running, and ``NWBSink`` lands it in the
-    ``settings_annotations`` series alongside the INITIAL snapshot.
+    ``settings_annotations`` table alongside the INITIAL snapshot.
 
     The mid-run change is driven by ``_SinkSettingsPoker`` — when its
     ``NWBSinkSettings`` message lands at ``NWBSink.INPUT_SETTINGS``, the
@@ -700,7 +700,7 @@ def test_writer_pipeline_settings_updated_event_via_graph(tmp_path):
     assert outpath.exists()
     with NWBHDF5IO(str(outpath), "r") as io:
         nwbfile = io.read()
-        rows = [json.loads(s) for s in nwbfile.acquisition["settings_annotations"].data[:]]
+        rows = [json.loads(s) for s in nwbfile.events["settings_annotations"]["annotation"].data[:]]
 
     initial = [r for r in rows if r["event_type"] == "INITIAL"]
     updated = [r for r in rows if r["event_type"] == "UPDATED"]

@@ -13,7 +13,7 @@ dependencies = [
   "ezmsg>=3.10.0b7",
   "ezmsg-baseproc>=1.17.0",
   "numpy>=1.26.0",
-  "pynwb",
+  "pynwb>=4.0.0",
   # 3.16 is the first h5py built on HDF5 2.0, whose files compressed datasets may need.
   "h5py>=3.16",
   # JPEG-LS (FCIDECOMP) and other HDF5 filters, e.g. for compressed Orion recordings.

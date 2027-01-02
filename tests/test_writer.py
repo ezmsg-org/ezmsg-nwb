@@ -731,11 +731,11 @@ def test_sample_trigger_routes_to_epochs():
     path.unlink(missing_ok=True)
 
 
-# -- annotation series writer --
+# -- annotation writer --
 
 
-def test_write_annotation_creates_series_and_appends(tmp_path):
-    """First annotation write should create the AnnotationSeries; subsequent
+def test_write_annotation_creates_table_and_appends(tmp_path):
+    """First annotation write should create the EventsTable; subsequent
     writes should append rows."""
     outpath = tmp_path / "ezmsg_nwb_annotation_test.nwb"
     sink = NWBSinkConsumer(
@@ -752,9 +752,9 @@ def test_write_annotation_creates_series_and_appends(tmp_path):
 
     with NWBHDF5IO(outpath, "r") as io:
         nwbfile = io.read()
-        series = nwbfile.acquisition["settings_annotations"]
-        assert list(series.data[:]) == ['{"k": "a"}', '{"k": "b"}']
-        np.testing.assert_array_equal(series.timestamps[:], np.array([1.0, 2.0]))
+        table = nwbfile.events["settings_annotations"]
+        assert list(table["annotation"].data[:]) == ['{"k": "a"}', '{"k": "b"}']
+        np.testing.assert_array_equal(table["timestamp"].data[:], np.array([1.0, 2.0]))
 
 
 def test_write_annotation_keeps_file_with_no_acquisition_data(tmp_path):
@@ -801,12 +801,12 @@ def test_write_annotation_after_data_uses_data_baseline(tmp_path):
 
     with NWBHDF5IO(outpath, "r") as io:
         nwbfile = io.read()
-        ts = nwbfile.acquisition["settings_annotations"].timestamps[:]
+        ts = nwbfile.events["settings_annotations"]["timestamp"].data[:]
     np.testing.assert_array_equal(ts, np.array([1.0]))
 
 
 def test_write_annotation_multiple_tables_coexist(tmp_path):
-    """Two distinct table_names should produce two distinct AnnotationSeries."""
+    """Two distinct table_names should produce two distinct EventsTables."""
     outpath = tmp_path / "ezmsg_nwb_annotation_multi_test.nwb"
     sink = NWBSinkConsumer(
         settings=NWBSinkSettings(
@@ -823,8 +823,8 @@ def test_write_annotation_multiple_tables_coexist(tmp_path):
 
     with NWBHDF5IO(outpath, "r") as io:
         nwbfile = io.read()
-        assert list(nwbfile.acquisition["settings_annotations"].data[:]) == ["A", "C"]
-        assert list(nwbfile.acquisition["user_notes"].data[:]) == ["B"]
+        assert list(nwbfile.events["settings_annotations"]["annotation"].data[:]) == ["A", "C"]
+        assert list(nwbfile.events["user_notes"]["annotation"].data[:]) == ["B"]
 
 
 def test_write_annotation_serializes_json_payload(tmp_path):
@@ -844,7 +844,7 @@ def test_write_annotation_serializes_json_payload(tmp_path):
 
     with NWBHDF5IO(outpath, "r") as io:
         nwbfile = io.read()
-        round_tripped = json.loads(nwbfile.acquisition["settings_annotations"].data[0])
+        round_tripped = json.loads(nwbfile.events["settings_annotations"]["annotation"].data[0])
     assert round_tripped["component"] == "X.Y"
     assert round_tripped["settings"] == {"foo": 1}
 
