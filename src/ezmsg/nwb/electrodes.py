@@ -77,7 +77,7 @@ electrodes carries ``x``/``y``, it would also make :func:`has_channel_metadata`
 answer True for files that have no channel map at all.
 
 ``pin`` is also what a writer might call something else, such as a connector pin's
-name, so it counts only when it holds numbers; see :func:`_source`.
+name, so it counts only when a series' own rows hold numbers; see :func:`_source`.
 """
 
 
@@ -141,14 +141,14 @@ def _bank_letter(value: typing.Any) -> str:
     return chr(ord("A") + number - 1) if 1 <= number <= 26 else ""
 
 
-def _source(table: typing.Any, field: str) -> typing.Optional[str]:
-    """The electrodes column that feeds *field*, or None if the table has none."""
+def _source(table: typing.Any, field: str, rows: typing.Any = slice(None)) -> typing.Optional[str]:
+    """The electrodes column that feeds *field* for *rows*, or None if the table has none."""
     available = getattr(table, "colnames", ()) or ()
     for name in COLUMN_SOURCES[field]:
         if name not in available:
             continue
         if name == "pin":
-            values = _column_values(table[name])
+            values = _column_values(table[name], rows)
             if values is None or values.dtype.kind not in "iuf":
                 continue
         return name
@@ -168,7 +168,7 @@ def _column(table: typing.Any, name: typing.Optional[str], region_idx: np.ndarra
 
 
 def has_channel_metadata(table: typing.Any) -> bool:
-    """Whether this table carries anything beyond labels to build an axis from."""
+    """Whether this table carries anything beyond labels to build an axis from, for all of its rows."""
     return any(_source(table, field) for field in COLUMN_SOURCES if field != "label")
 
 
@@ -190,7 +190,8 @@ def build_channel_axis(
     because the caller asked for this explicitly and a record of all zeros would
     answer that request with fabricated data.
     """
-    if not has_channel_metadata(table):
+    sources = {field: _source(table, field, region_idx) for field in COLUMN_SOURCES}
+    if not any(name for field, name in sources.items() if field != "label"):
         available = sorted(getattr(table, "colnames", ()) or ())
         wanted = sorted({c for f, names in COLUMN_SOURCES.items() if f != "label" for c in names})
         raise ValueError(
@@ -202,7 +203,6 @@ def build_channel_axis(
 
     # Any other column a writer stored -- ``unit``, application fields -- follows the live fields, which keep
     #  their place so code reading ``ch["x"]`` is unaffected.
-    sources = {field: _source(table, field) for field in COLUMN_SOURCES}
     skip = NWB_ELECTRODE_COLUMNS | set(CHANNEL_DTYPE.names) | set(sources.values())
     extras = {name: _column_values(table[name], region_idx) for name in table.colnames if name not in skip}
     extras = {name: values for name, values in extras.items() if values is not None}
