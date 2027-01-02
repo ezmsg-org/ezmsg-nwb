@@ -32,7 +32,7 @@ from .clockmodel import (
     group_clocks,
     reconstruct_group,
 )
-from .electrodes import build_channel_axis, series_channel_axis
+from .electrodes import _column_values, build_channel_axis, series_channel_axis
 from .scaling import StreamScaling, describe_stream_scaling, scaling_fingerprint
 from .util import ReferenceClockType, as_text, as_text_array, interval_median, is_zarr_array
 
@@ -152,7 +152,11 @@ class StreamInfo:
     """Whether the file has explicit per-sample timestamps for this stream."""
 
     is_event: bool = False
-    """Whether this stream is an interval table (events) vs timeseries."""
+    """Whether this stream is a table of intervals or events, or annotations, vs timeseries."""
+
+    t_stop: typing.Optional[float] = None
+    """When the last event ends (relative to file, before ts_off adjustment), for a table
+    that says so. None means the stream ends with its last timestamp or sample."""
 
     gap_times: typing.Any = None
     """Per-sample timestamps to look for gaps in, when they are more reliable than
@@ -164,7 +168,7 @@ class StreamInfo:
     (see :meth:`NWBSlicer.segment_starts`)."""
 
     table_ref: typing.Any = None
-    """Reference to the interval table (events only)."""
+    """Reference to the interval or events table, for a stream that comes from one."""
 
     scaling: typing.Optional[StreamScaling] = None
     """What this stream's stored samples mean -- gain, offset, and the unit they
@@ -452,6 +456,7 @@ class NWBSlicer:
                         timestamps=table.start_time[:],
                         has_timestamps=True,
                         is_event=True,
+                        t_stop=float(table.stop_time[-1]),
                         table_ref=table,
                     )
 
@@ -474,6 +479,22 @@ class NWBSlicer:
         all_timeseries = deduped
         self._all_timeseries = [ts for _, ts in all_timeseries]
         self._all_intervals = list((time_intervals or {}).values())
+        # ``/events`` needs NWB schema 2.10 (pynwb 4).
+        self._all_events = list((getattr(nwbfile, "events", None) or {}).values())
+
+        # Names repeat across groups -- a table in ``/events`` and an older ``AnnotationSeries`` in
+        # ``/acquisition``. The other stream keeps the bare name, which is what finds it today.
+        taken = set(time_intervals or {}) | {ts.name for ts in self._all_timeseries}
+        for table in self._all_events:
+            key = f"events/{table.name}" if table.name in taken else table.name
+            if self._stream_keys is not None and key not in self._stream_keys:
+                continue
+            if len(table) == 0:
+                ez.logger.warning(f"Skipping empty EventsTable: {table.name}")
+                continue
+            info = self._streams[key] = self._events_info(key, table)
+            start_time = min(start_time, self._ts_off + info.t0)
+            stop_time = max(stop_time, self._ts_off + info.t_stop)
 
         # When a stream_keys filter is set and dejitter is on, also admit each
         # requested stream's ``*_device_ts`` partner into discovery even though
@@ -683,6 +704,48 @@ class NWBSlicer:
             scaling = scaling_fingerprint(info.template.attrs)
             info.template.config_id = config_id if scaling is None else chain_config_id(config_id, scaling)
 
+    @staticmethod
+    def _events_info(key: str, table: typing.Any) -> StreamInfo:
+        """An ``EventsTable`` as an event stream: one row per event, one text channel per column."""
+        times = np.asarray(table["timestamp"].data[:], dtype=float)
+        # Unlike a series' timestamps, rows may be in any order.
+        order = np.argsort(times, kind="stable")
+        columns = {c: _column_values(table[c], order, cast=False) for c in table.colnames if c != "timestamp"}
+        skipped = [c for c, values in columns.items() if values is None]
+        if skipped:
+            ez.logger.warning(f"{key}: skipping columns that do not hold one value per event: {skipped}")
+        columns = {c: as_text_array(values) for c, values in columns.items() if values is not None}
+        times = times[order]
+        if not columns:
+            # Bare times, such as licks. A message with no channels would be taken for an empty one.
+            columns = {"timestamp": as_text_array(times)}
+        durations = table["duration"].data[:] if "duration" in table.colnames else 0.0
+        ends = np.asarray(table["timestamp"].data[:], dtype=float) + np.nan_to_num(np.asarray(durations, dtype=float))
+
+        dset = np.stack(list(columns.values()), axis=1)
+        ch_axis = AxisArray.CoordinateAxis(data=np.array(list(columns)), dims=["ch"])
+        ch_axis.fingerprint  # primed once for the file -- see `_load`
+        return StreamInfo(
+            dset=dset,
+            template=AxisArray(
+                data=np.zeros((0, len(columns)), dtype=dset.dtype),
+                dims=["time", "ch"],
+                axes={
+                    "time": AxisArray.CoordinateAxis(data=np.array([]), dims=["time"], unit="s"),
+                    "ch": ch_axis,
+                },
+                key=key,
+                stream_dim="time",
+            ),
+            t0=float(times[0]),
+            n_samples=len(times),
+            timestamps=times,
+            has_timestamps=True,
+            is_event=True,
+            t_stop=float(ends.max()),
+            table_ref=table,
+        )
+
     # --- Dejitter / clock reconstruction ---
 
     @staticmethod
@@ -858,8 +921,8 @@ class NWBSlicer:
             # ~128 s, enough to shift the bound by minutes. Keep every term a
             # Python float so the arithmetic stays float64.
             gain = 1.0 / float(info.fs) if info.fs else 1.0
-            if info.is_event and info.table_ref is not None:
-                stop_time = max(stop_time, ts_off + float(info.table_ref.stop_time[-1]))
+            if info.t_stop is not None:
+                stop_time = max(stop_time, ts_off + info.t_stop)
             elif info.has_timestamps and info.timestamps is not None:
                 ts = info.timestamps
                 if not info.fs:
@@ -953,6 +1016,7 @@ class NWBSlicer:
     def _event_times(self) -> list[typing.Any]:
         """Start times of every non-empty event stream in the file."""
         times = [t.start_time for t in self._all_intervals if t is not None]
+        times += [np.sort(t["timestamp"].data[:]) for t in self._all_events]
         times += [s.timestamps for s in self._all_timeseries if isinstance(s, pynwb.misc.AnnotationSeries)]
         return [t for t in times if len(t)]
 
@@ -1091,7 +1155,6 @@ class NWBSlicer:
         template = info.template
 
         if info.is_event:
-            # Event/interval table: timestamps are start_time values
             timestamps = info.timestamps
             start_idx = int(np.searchsorted(timestamps, t_start, side="left"))
             stop_idx = int(np.searchsorted(timestamps, t_end, side="left"))
@@ -1101,9 +1164,9 @@ class NWBSlicer:
 
             # Return all events in the window as a single AxisArray.
             # Times come from ``info.timestamps`` -- the interval table's
-            # ``start_time`` copied at discovery, or an annotation series' own
-            # timestamps -- so this path never reaches into ``table_ref``, which
-            # only one of the two event flavours has.
+            # ``start_time`` or the events table's ``timestamp`` copied at
+            # discovery, or an annotation series' own timestamps -- so this path
+            # never reaches into ``table_ref``, whose columns depend on the flavour.
             out_data = info.dset[start_idx:stop_idx]
             event_times = self._ts_off + np.asarray(timestamps[start_idx:stop_idx])
 
