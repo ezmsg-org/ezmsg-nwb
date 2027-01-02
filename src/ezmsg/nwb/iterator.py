@@ -415,7 +415,8 @@ class NWBAxisArrayIterator(BaseStatefulProducer[NWBIteratorSettings, AxisArray, 
             self._state.pass_dur = n_chunks * chunk_dur
             chunk_boundaries = slicer.file_start + np.arange(n_chunks) * chunk_dur
         else:
-            n_chunks = int(np.ceil((slicer.stop_time - slicer.start_time) / chunk_dur))
+            # At least one: a lone event spans no time.
+            n_chunks = max(1, int(np.ceil((slicer.stop_time - slicer.start_time) / chunk_dur)))
             chunk_boundaries = slicer.start_time + np.arange(n_chunks) * chunk_dur - slicer.ts_off
 
         self._state.streams = {}
