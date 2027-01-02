@@ -24,13 +24,15 @@ from .clockmodel import (
     DEFAULT_DEJITTER_METHOD,
     GAP_MIN_S,
     GAP_VERIFY_WIN,
+    ClockModel,
+    ClockTimes,
     cache_lookup,
     cache_store,
     detect_group_gaps,
     find_real_gaps,
     gap_threshold,
     group_clocks,
-    reconstruct_group,
+    group_models,
 )
 from .electrodes import _column_values, build_channel_axis, series_channel_axis
 from .scaling import StreamScaling, describe_stream_scaling, scaling_fingerprint
@@ -146,7 +148,8 @@ class StreamInfo:
     """Total sample count in the stream."""
 
     timestamps: typing.Any = None
-    """h5py dataset or numpy array of explicit timestamps, or None for rate-only."""
+    """h5py dataset, numpy array or :class:`~ezmsg.nwb.clockmodel.ClockTimes` of explicit
+    timestamps, or None for rate-only. Only slices and single indices work on all three."""
 
     has_timestamps: bool = False
     """Whether the file has explicit per-sample timestamps for this stream."""
@@ -321,9 +324,9 @@ class NWBSlicer:
             a list of key-lists forces exactly those groupings (unlisted
             correctable streams become singleton self-fits). Ignored when
             ``dejitter`` is False.
-        dejitter_cache: Cache reconstructed timestamp vectors on disk (default
+        dejitter_cache: Cache the fitted clock models on disk (default
             True) so repeated opens of the same file -- e.g. multi-pass training
-            -- reconstruct once and reload thereafter.
+            -- fit once and reload thereafter.
         real_gap_threshold: Guard against smoothing over *genuine* data gaps
             (dropped packets). ``None`` (default) auto-derives a per-stream jump
             threshold from that stream's jitter envelope, so only jumps
@@ -568,7 +571,17 @@ class NWBSlicer:
             is_event_series = isinstance(child, pynwb.misc.AnnotationSeries)
 
             if has_timestamps:
-                rate = 0.0 if is_event_series else nominal_rate(child, child.timestamps)
+                rate = (
+                    0.0
+                    if is_event_series
+                    else nominal_rate(
+                        child,
+                        # A partner nobody asked for is here for the dejitter pass, which does not use its rate.
+                        child.timestamps[:1024]
+                        if matched_key not in (self._stream_keys or [matched_key])
+                        else child.timestamps,
+                    )
+                )
 
                 t0_val = child.timestamps[0]
                 start_time = min(start_time, self._ts_off + t0_val)
@@ -856,10 +869,10 @@ class NWBSlicer:
         endpoints: list[dict] = []
         for ck, dk in pairs.items():
             dts = self._streams[dk].timestamps
-            endpoints.append({"key": ck, "t0": float(dts[0]), "tend": float(dts[-1]), "n": len(dts)})
+            endpoints.append({"key": ck, "t0": float(dts[0]), "tend": float(dts[-1]), "n": dts.shape[0]})
         return group_clocks(endpoints)
 
-    def _replace_timestamps(self, conv_key: str, arr: np.ndarray) -> None:
+    def _replace_timestamps(self, conv_key: str, model: ClockModel) -> None:
         """Swap in reconstructed timestamps for a stream.
 
         ``info.t0`` is intentionally left as ``_load`` set it (the raw first
@@ -870,7 +883,8 @@ class NWBSlicer:
         the grid is unaffected while the per-sample ``timestamps`` -- what the
         gap-splitter and chunk anchoring actually read -- are the clean ones.
         """
-        self._streams[conv_key].timestamps = arr
+        info = self._streams[conv_key]
+        info.timestamps = ClockTimes(model, info.n_samples)
 
     def _apply_dejitter(self) -> None:
         """Reconstruct smoothed monotone timestamps for correctable streams.
@@ -887,40 +901,45 @@ class NWBSlicer:
             return
 
         params = (DEFAULT_DEJITTER_METHOD, DEFAULT_DEJITTER_KNOTS, self._real_gap_threshold, self._gap_tolerance)
-        signature = self._file_signature()
+        file_signature = self._file_signature()
 
         for group in self._resolve_groups(pairs):
-            cached = {ck: (cache_lookup(signature, ck, params) if self._dejitter_cache else None) for ck in group}
-            cached_gaps = {
-                ck: (cache_lookup(signature, f"{ck}#gaps", params) if self._dejitter_cache else None) for ck in group
-            }
-            if all(v is not None for v in (*cached.values(), *cached_gaps.values())):
-                for ck, arr in cached.items():
-                    self._replace_timestamps(ck, arr)
-                    self._streams[ck].gaps = cached_gaps[ck]
+            # The raw stamps' ends as well as the file's path, which is all there is to go on for a
+            # remote file that may have been replaced.
+            signature = {}
+            for ck in group:
+                raw = [self._streams[k].timestamps for k in (ck, pairs[ck])]
+                signature[ck] = repr((file_signature, "knots", [(t.shape[0], float(t[0]), float(t[-1])) for t in raw]))
+            cached = {}
+            if self._dejitter_cache:
+                cached = {
+                    ck: [cache_lookup(signature[ck], name, params) for name in (ck, f"{ck}#gaps")] for ck in group
+                }
+            if cached and all(v is not None for pair in cached.values() for v in pair):
+                for ck, (knots, gaps) in cached.items():
+                    self._replace_timestamps(ck, ClockModel(*knots))
+                    self._streams[ck].gaps = gaps
                 continue
 
-            # Cache miss somewhere in the group: materialize the whole group's
-            # timestamps (a shared model needs every member) and reconstruct.
+            # Cache miss somewhere in the group: fit the whole group (a shared model needs every
+            # member). A stream on its own is read straight from the file, a part at a time. A group is
+            # gone through several times, so it is loaded once: 16 bytes per sample per stream.
             members = []
             for ck in group:
-                dk = pairs[ck]
-                members.append(
-                    {
-                        "key": ck,
-                        "dataset": np.asarray(self._streams[ck].timestamps[:], dtype=float),
-                        "device": np.asarray(self._streams[dk].timestamps[:], dtype=float),
-                        "period": 1.0 / float(self._streams[ck].fs) if self._streams[ck].fs else None,
-                    }
-                )
+                info = self._streams[ck]
+                dataset, device = info.timestamps, self._streams[pairs[ck]].timestamps
+                if len(group) > 1:
+                    dataset, device = (np.asarray(t[:], dtype=float) for t in (dataset, device))
+                period = 1.0 / float(info.fs) if info.fs else None
+                members.append({"key": ck, "dataset": dataset, "device": device, "period": period})
             gaps = detect_group_gaps(members, self._real_gap_threshold, self._gap_tolerance)
-            recon = reconstruct_group(members, DEFAULT_DEJITTER_KNOTS, DEFAULT_DEJITTER_METHOD, gaps=gaps)
-            for ck, arr in recon.items():
-                self._replace_timestamps(ck, arr)
+            models = group_models(members, DEFAULT_DEJITTER_KNOTS, DEFAULT_DEJITTER_METHOD, gaps=gaps)
+            for ck, model in models.items():
+                self._replace_timestamps(ck, model)
                 self._streams[ck].gaps = gaps[ck]
                 if self._dejitter_cache:
-                    cache_store(signature, ck, params, arr)
-                    cache_store(signature, f"{ck}#gaps", params, gaps[ck])
+                    cache_store(signature[ck], ck, params, np.stack((model.knots_x, model.knots_y)))
+                    cache_store(signature[ck], f"{ck}#gaps", params, gaps[ck])
 
         self._prune_hidden_device_streams()
         self._recompute_time_bounds()
@@ -1148,14 +1167,14 @@ class NWBSlicer:
         ts = self._streams[stream_key].timestamps
         # ponytail: reads every timestamp when they are still on disk. Only used on a
         # seek; bisect on disk instead if seeking a remote file gets slow.
-        return int(np.searchsorted(ts if isinstance(ts, np.ndarray) else ts[:], t, side="left"))
+        return int((ts if hasattr(ts, "searchsorted") else ts[:]).searchsorted(t, side="left"))
 
     def stop_index(self, stream_key: str, start_idx: int, t_end: float) -> int:
         """Index of the first sample at or after ``start_idx`` whose timestamp is not before ``t_end``."""
         info = self._streams[stream_key]
         ts = info.timestamps
-        if isinstance(ts, np.ndarray):
-            return max(start_idx, int(np.searchsorted(ts, t_end, side="left")))
+        if hasattr(ts, "searchsorted"):
+            return max(start_idx, int(ts.searchsorted(t_end, side="left")))
         # On disk: read forward only as far as needed, about a second at a time.
         step = max(int(info.fs), 1024)
         while start_idx < info.n_samples:
@@ -1270,12 +1289,9 @@ class NWBSlicer:
                 raise ValueError(f"Stream '{stream_key}' has no explicit timestamps. Use read_by_index instead.")
             timestamps = info.timestamps
             # Materialize if h5py dataset for searchsorted
-            if hasattr(timestamps, "shape") and not isinstance(timestamps, np.ndarray):
-                ts_arr = timestamps[:]
-            else:
-                ts_arr = timestamps
-            start_idx = int(np.searchsorted(ts_arr, t_start, side="left"))
-            stop_idx = int(np.searchsorted(ts_arr, t_end, side="left"))
+            ts_arr = timestamps if hasattr(timestamps, "searchsorted") else timestamps[:]
+            start_idx = int(ts_arr.searchsorted(t_start, side="left"))
+            stop_idx = int(ts_arr.searchsorted(t_end, side="left"))
 
             out_data = info.dset[start_idx:stop_idx]
             time_axis = template.axes["time"]

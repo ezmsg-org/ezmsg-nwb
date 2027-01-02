@@ -87,3 +87,26 @@ def test_a_remote_zarr_store_reads_the_same(test_nwb_path, test_zarr_path):
             _same(a, b)
     finally:
         server.shutdown()
+
+
+def test_dejittering_reads_the_same_from_zarr(dejitter_gapped_nwb_path, tmp_path, monkeypatch):
+    """The fit reads the timestamps in parts, straight from the store."""
+    from pynwb import NWBHDF5IO
+
+    from ezmsg.nwb.clockmodel import ClockTimes
+    from ezmsg.nwb.slicer import NWBSlicer
+
+    path = tmp_path / "dejitter.nwb.zarr"
+    with NWBHDF5IO(str(dejitter_gapped_nwb_path), "r") as src, NWBZarrIO(str(path), mode="w") as dst:
+        dst.export(src_io=src, write_args=dict(link_data=False))
+    # The export copies the data the two series share, so only their names still pair them.
+    monkeypatch.setattr(NWBSlicer, "_data_addr", staticmethod(lambda dset: None))
+    times = []
+    for p in (dejitter_gapped_nwb_path, path):
+        s = NWBSlicer(p, stream_keys=["HUB"], dejitter_cache=False, real_gap_threshold=0.1)
+        info = s.get_stream_info("HUB")
+        assert isinstance(info.timestamps, ClockTimes)
+        assert info.gaps.size == 1
+        times.append(info.timestamps[:])
+        s.close()
+    np.testing.assert_allclose(times[1], times[0], rtol=0, atol=1e-9)

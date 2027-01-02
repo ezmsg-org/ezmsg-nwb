@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 
+import ezmsg.nwb.clockmodel as cm
 from ezmsg.nwb.clockmodel import (
     ClockModel,
     _enforce_join_monotonicity,
@@ -375,3 +376,47 @@ def test_cache_roundtrip(tmp_path, monkeypatch):
     assert got is not None and np.array_equal(got, arr)
     # A different fit param is a cache miss.
     assert cache_lookup(sig, key, ("piecewise_linear", 20)) is None
+
+
+# -- models in place of whole vectors --
+
+
+def _gappy_group(n=20_000, fs=1000.0):
+    """A clean and a corrupted hub on one device clock, each with two gaps."""
+    rng = np.random.default_rng(3)
+    t = np.arange(n) / fs * (1 + 2e-5) + 1e-3 * np.sin(np.arange(n) / fs)
+    t[n // 3 :] += 0.4
+    t[n // 2 :] += 0.2
+    return [
+        {"key": "clean", "device": 1.7e9 + t, "dataset": t + rng.normal(0, 1e-5, n), "period": 1 / fs},
+        {"key": "bad", "device": 1.7e9 + t, "dataset": t + 0.01 + rng.normal(0, 5e-3, n), "period": 1 / fs},
+    ]
+
+
+def test_block_size_does_not_change_the_result(monkeypatch):
+    """Going through the timestamps in parts is the same as having them all."""
+    members = _gappy_group()
+    whole_gaps, whole = cm.detect_group_gaps(members), cm.reconstruct_group(members)
+    assert all(g.size == 2 for g in whole_gaps.values())
+    monkeypatch.setattr(cm, "BLOCK", 97)
+    gaps, parts = cm.detect_group_gaps(members), cm.reconstruct_group(members)
+    for key in whole:
+        np.testing.assert_array_equal(gaps[key], whole_gaps[key])
+        np.testing.assert_allclose(parts[key], whole[key], rtol=0, atol=1e-9)
+
+
+def test_clock_times_reads_like_the_array():
+    members = _gappy_group()
+    for key, model in cm.group_models(members).items():
+        whole = model(np.arange(20_000))
+        times = cm.ClockTimes(model, 20_000)
+        assert len(times) == 20_000 and times.shape == whole.shape
+        assert times[0] == whole[0] and times[-1] == whole[-1] and times[6666] == whole[6666]
+        for part in (slice(5, 900), slice(None), slice(19_990, 30_000), slice(7, 7), slice(-3, None)):
+            np.testing.assert_array_equal(times[part], whole[part])
+        np.testing.assert_array_equal(np.asarray(times), whole)
+        for t in (-1.0, whole[0], whole[6666], whole[6666] + 0.1, whole[12_000] + 1e-4, whole[-1], 99.0):
+            for side in ("left", "right"):
+                assert times.searchsorted(t, side=side) == np.searchsorted(whole, t, side=side)
+        with pytest.raises(IndexError):
+            times[20_000]

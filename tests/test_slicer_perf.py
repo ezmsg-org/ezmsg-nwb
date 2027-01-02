@@ -77,26 +77,19 @@ def test_clock_model_helpers_use_the_same_shortcut():
 
     assert _nominal_period(times) == float(np.median(np.diff(times)))
 
-    # And the threshold, against the same function computed with a full median.
-    import ezmsg.nwb.clockmodel as cm
-
-    subsampled = _auto_gap_threshold(times)
-    original = cm.interval_median
-    cm.interval_median = lambda v: float(np.median(v))
-    try:
-        reference = _auto_gap_threshold(times)
-    finally:
-        cm.interval_median = original
-    assert subsampled == reference
+    # And the threshold, whose period is that median when none is given.
+    assert _auto_gap_threshold(times) == _auto_gap_threshold(times, float(np.median(np.diff(times))))
 
 
-def test_gap_threshold_percentile_stays_on_the_full_array():
+@pytest.mark.parametrize("block", [1 << 20, 1000])
+def test_gap_threshold_percentile_covers_every_interval(monkeypatch, block):
     """Guard the deliberate asymmetry: subsampling the percentile too would be
     16x faster and would move the threshold ~1.4%, re-segmenting streams."""
-    import inspect
+    import ezmsg.nwb.clockmodel as cm
 
-    from ezmsg.nwb.clockmodel import _auto_gap_threshold
-
-    src = inspect.getsource(_auto_gap_threshold)
-    assert "interval_median(dt)" in src
-    assert "np.percentile(np.abs(dt - period)" in src
+    monkeypatch.setattr(cm, "BLOCK", block)
+    times = np.cumsum(np.random.default_rng(0).exponential(1e-3, 300_000))
+    dt = np.diff(times)
+    period = float(np.median(dt))
+    envelope = np.percentile(np.abs(dt - period), cm.GAP_ENVELOPE_PCT)
+    assert cm._auto_gap_threshold(times, period) == pytest.approx(period + cm.GAP_ENVELOPE_MULT * envelope, rel=1e-12)
