@@ -30,12 +30,17 @@ Everything here is pure numpy and file-agnostic so it can be driven both at read
 time (see :class:`~ezmsg.nwb.slicer.NWBSlicer`) and by an offline tool that
 rewrites corrected timestamps into an NWB file. The fit family is pluggable via
 ``method``; ``"piecewise_linear"`` is the only one implemented today and needs
-no dependency beyond numpy. A monotone cubic (PCHIP) variant can drop in later
+no dependency beyond numpy. The result is itself a piecewise-linear map from sample
+index to time, so it is kept as its knots (:class:`ClockModel`) and evaluated where it
+is read (:class:`ClockTimes`), and no step needs a stream's whole timestamp vector at
+once: the ``times`` arguments here can be anything that slices, such as an h5py
+dataset. A monotone cubic (PCHIP) variant can drop in later
 behind an optional scipy extra without changing callers.
 """
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import typing
 from dataclasses import dataclass
@@ -43,7 +48,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .util import interval_median
+from .util import MEDIAN_SUBSAMPLE_MAX
 
 DEFAULT_DEJITTER_KNOTS = 40
 """Number of knots for the piecewise-linear fit. ~40 over a multi-million-sample
@@ -105,19 +110,37 @@ recordings self-fit to 0.3-0.5 periods, while a stream whose stamps were written
 at the wrong intra-chunk rate lands at ~37."""
 
 CACHE_DIR = Path("~").expanduser() / ".ezmsg" / "nwb-cache" / "dejitter"
-"""Where reconstructed timestamp vectors are cached across file opens, alongside
+"""Where fitted clock models are cached across file opens, alongside
 remfile's ``nwb-cache``. Multi-pass workloads (e.g. training over many epochs of
-the same files) reconstruct once and reload thereafter."""
+the same files) fit once and reload thereafter."""
+
+BLOCK = 1 << 20
+"""How many timestamps are read at a time by the steps that go through all of them."""
+
+
+def _load(times: typing.Any, start: int, stop: int) -> np.ndarray:
+    return np.asarray(times[start:stop], dtype=float)
+
+
+def _n(times: typing.Any) -> int:
+    return np.shape(times)[0]  # a zarr array has no ``len``
+
+
+def _blocks(n: int) -> typing.Iterator[tuple[int, int]]:
+    return ((a, min(a + BLOCK, n)) for a in range(0, n, BLOCK))
 
 
 # --- Monotone map ---------------------------------------------------------
 
 
-def _binned_knots(x: np.ndarray, y: np.ndarray, n_knots: int) -> tuple[np.ndarray, np.ndarray]:
-    """Knot ``(x, y)`` pairs: the per-bin medians over ``n_knots`` index bins.
+def _binned_knots(
+    x: typing.Any, y: typing.Any, n_knots: int, start: int = 0, stop: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Knot ``(x, y)`` pairs: the per-bin medians over ``n_knots`` index bins of ``[start, stop)``.
 
     ``x`` and ``y`` are paired samples ordered by acquisition index; ``x`` is a
-    monotone-trend quantity (sample index, or a device/dataset clock). Binning
+    monotone-trend quantity, such as a device clock, or None for the sample index
+    itself. They are read one bin at a time. Binning
     by index position and taking the median in each bin gives a knot pair that
     is robust to per-sample jitter and to the rare backward hop. The returned
     ``knots_x`` is forced strictly increasing (ties dropped) so it is a valid
@@ -133,17 +156,23 @@ def _binned_knots(x: np.ndarray, y: np.ndarray, n_knots: int) -> tuple[np.ndarra
     (``min``/``max`` of ``x``) and added as boundary knots -- accurate because
     the underlying clock drift is smooth and near-linear over a single bin.
     """
-    n = x.shape[0]
+    n = (_n(y) if stop is None else stop) - start
     if n == 0:
         return np.empty(0), np.empty(0)
-    edges = np.linspace(0, n, n_knots + 1).astype(int)
+    edges = (start + np.linspace(0, n, n_knots + 1).astype(int)).tolist()
+    x_lo, x_hi = (float(start), float(start + n - 1)) if x is None else (np.inf, -np.inf)
     kx_list: list[float] = []
     ky_list: list[float] = []
     for a, b in zip(edges[:-1], edges[1:]):
         if b <= a:
             continue
-        kx_list.append(float(np.median(x[a:b])))
-        ky_list.append(float(np.median(y[a:b])))
+        if x is None:
+            kx_list.append((a + b - 1) / 2)
+        else:
+            x_bin = _load(x, a, b)
+            kx_list.append(float(np.median(x_bin)))
+            x_lo, x_hi = min(x_lo, float(x_bin.min())), max(x_hi, float(x_bin.max()))
+        ky_list.append(float(np.median(_load(y, a, b))))
     kx = np.asarray(kx_list, dtype=float)
     ky = np.asarray(ky_list, dtype=float)
     if kx.shape[0] == 0:
@@ -155,8 +184,6 @@ def _binned_knots(x: np.ndarray, y: np.ndarray, n_knots: int) -> tuple[np.ndarra
     # Extend the end segments to the true domain edges so the outer half-bins
     # aren't clamped flat by np.interp.
     if kx.shape[0] >= 2:
-        x_lo = float(np.min(x))
-        x_hi = float(np.max(x))
         if x_lo < kx[0]:
             slope = (ky[1] - ky[0]) / (kx[1] - kx[0])
             y_lo = ky[0] + slope * (x_lo - kx[0])
@@ -190,6 +217,33 @@ class ClockModel:
         return np.interp(np.asarray(x, dtype=float), self.knots_x, self.knots_y)
 
 
+class ClockTimes:
+    """A stream's timestamps, computed from its sample index -> time model where they are read.
+
+    Slices like the array ``model(np.arange(n))`` without ever holding it.
+    """
+
+    dtype = np.dtype(float)
+
+    def __init__(self, model: ClockModel, n: int):
+        self.model = model
+        self.shape = (n,)
+
+    def __len__(self) -> int:
+        return self.shape[0]
+
+    def __getitem__(self, key: typing.Union[int, slice]) -> typing.Any:
+        ix = range(len(self))[key]
+        return self.model(np.arange(ix.start, ix.stop, ix.step) if isinstance(ix, range) else ix)
+
+    def __array__(self, dtype: typing.Any = None, copy: typing.Optional[bool] = None) -> np.ndarray:
+        return np.asarray(self[:], dtype=dtype)
+
+    def searchsorted(self, t: float, side: str = "left") -> int:
+        """As for an array; the model never runs backwards."""
+        return (bisect.bisect_left if side == "left" else bisect.bisect_right)(self, t)
+
+
 def fit_map(
     x: typing.Any,
     y: typing.Any,
@@ -202,21 +256,27 @@ def fit_map(
     implemented; other names raise so a typo fails loudly rather than silently
     using the default.
     """
+    _check_method(method)
+    kx, ky = _binned_knots(x, y, n_knots)
+    return ClockModel(knots_x=kx, knots_y=ky, method=method)
+
+
+def _check_method(method: str) -> None:
     if method != "piecewise_linear":
         raise ValueError(f"Unknown dejitter method {method!r}; only 'piecewise_linear' is implemented.")
-    kx, ky = _binned_knots(np.asarray(x, dtype=float), np.asarray(y, dtype=float), n_knots)
-    return ClockModel(knots_x=kx, knots_y=ky, method=method)
 
 
 # --- Real-gap detection ---------------------------------------------------
 
 
-def _nominal_period(times: np.ndarray) -> float:
+def _nominal_period(times: typing.Any) -> float:
     """Robust sample period: the median inter-sample interval (gaps are rare, so
-    the median is unmoved by them)."""
-    if times.shape[0] < 2:
+    the median is unmoved by them). :func:`~ezmsg.nwb.util.interval_median`, block by block."""
+    n = _n(times) - 1
+    if n < 1:
         return 0.0
-    return interval_median(np.diff(times))
+    step = -(-n // MEDIAN_SUBSAMPLE_MAX)
+    return float(np.median(np.concatenate([np.diff(_load(times, a, b + 1))[-a % step :: step] for a, b in _blocks(n)])))
 
 
 def gap_threshold(period: float, tolerance: float = GAP_MIN_S) -> float:
@@ -229,7 +289,7 @@ def gap_threshold(period: float, tolerance: float = GAP_MIN_S) -> float:
     return period + max(tolerance, period)
 
 
-def _auto_gap_threshold(times: np.ndarray, period: float | None = None, tolerance: float = GAP_MIN_S) -> float:
+def _auto_gap_threshold(times: typing.Any, period: float | None = None, tolerance: float = GAP_MIN_S) -> float:
     """Per-stream real-gap threshold (an absolute inter-sample interval, s).
 
     :func:`gap_threshold`, widened to clear the stream's own jitter. ``period`` is
@@ -242,17 +302,25 @@ def _auto_gap_threshold(times: np.ndarray, period: float | None = None, toleranc
     it should catch. Threshold =
     ``period + max(tolerance, period, GAP_ENVELOPE_MULT * envelope)``.
     """
-    dt = np.diff(np.asarray(times, dtype=float))
-    if dt.size == 0:
+    n = _n(times) - 1
+    if n < 1:
         return np.inf
-    period = interval_median(dt) if period is None else period
-    # The percentile stays on the full array. It is the one statistic here that a
+    period = _nominal_period(times) if period is None else period
+    # The percentile covers every interval. It is the one statistic here that a
     # subsample genuinely moves: the 99.9th percentile of 200k values rests on
     # their top 200 rather than on 7000, which shifted this threshold by 1.4% on
     # a real stream. The threshold decides which jumps count as real gaps, so a
     # shift there re-segments the stream and re-times its samples -- a behaviour
-    # change, not a speedup.
-    envelope = float(np.percentile(np.abs(dt - period), GAP_ENVELOPE_PCT))
+    # change, not a speedup. Only the values from the percentile up are held.
+    rank = GAP_ENVELOPE_PCT / 100 * (n - 1)
+    keep = n - int(rank)
+    top = np.empty(0)
+    for a, b in _blocks(n):
+        top = np.concatenate((top, np.abs(np.diff(_load(times, a, b + 1)) - period)))
+        if top.size > keep:
+            top = np.partition(top, -keep)[-keep:]
+    top.sort()
+    envelope = float(top[0] + (top[min(1, keep - 1)] - top[0]) * (rank - int(rank)))
     return period + max(tolerance, period, GAP_ENVELOPE_MULT * envelope)
 
 
@@ -271,23 +339,23 @@ def find_real_gaps(
     spike self-cancels (its neighbours compensate), so its before/after levels
     match and it is rejected; a real gap shifts every later sample and survives.
     """
-    t = np.asarray(times, dtype=float)
-    n = t.shape[0]
+    n = _n(times)
     if n < 2 or threshold <= 0.0 or not np.isfinite(threshold):
         return np.empty(0, dtype=int)
-    candidates = np.flatnonzero(np.diff(t) > threshold)
-    if candidates.size == 0:
-        return np.empty(0, dtype=int)
     real: list[int] = []
-    for i in candidates:
-        lo = max(0, i - win)
-        hi = min(n, i + 1 + win)
-        pre_idx = np.arange(lo, i + 1)
-        post_idx = np.arange(i + 1, hi)
-        level_pre = float(np.mean(t[lo : i + 1] - period * pre_idx))
-        level_post = float(np.mean(t[i + 1 : hi] - period * post_idx))
-        if level_post - level_pre > 0.5 * threshold:
-            real.append(int(i))
+    for a, b in _blocks(n - 1):
+        # With room either side for the windows of a candidate at the block's edge.
+        first = max(0, a - win)
+        t = _load(times, first, b + 1 + win)
+        for i in np.flatnonzero(np.diff(t) > threshold).tolist():
+            if not a <= first + i < b:
+                continue
+            lo = max(0, i - win)
+            hi = min(t.shape[0], i + 1 + win)
+            level_pre = float(np.mean(t[lo : i + 1] - period * np.arange(lo, i + 1)))
+            level_post = float(np.mean(t[i + 1 : hi] - period * np.arange(i + 1, hi)))
+            if level_post - level_pre > 0.5 * threshold:
+                real.append(first + i)
     return np.asarray(real, dtype=int)
 
 
@@ -295,11 +363,6 @@ def _segments(n: int, gaps: np.ndarray) -> list[tuple[int, int]]:
     """Half-open ``[start, stop)`` segments split at each gap's left edge."""
     bounds = [0, *(gaps + 1).tolist(), n]
     return list(zip(bounds[:-1], bounds[1:]))
-
-
-def _smooth_eval(x: np.ndarray, y: np.ndarray, n_knots: int, method: str) -> np.ndarray:
-    """Fit ``x -> y`` and evaluate at ``x`` -- one smooth pass over a segment."""
-    return fit_map(x, y, n_knots, method)(x)
 
 
 def _enforce_join_monotonicity(
@@ -349,44 +412,64 @@ def _enforce_join_monotonicity(
 # --- Reconstruction -------------------------------------------------------
 
 
-def reconstruct_self(
+def _join(
+    parts: list[tuple[np.ndarray, np.ndarray]],
+    segments: list[tuple[int, int]],
+    raw: typing.Any,
+    period: float | None,
+    method: str,
+) -> ClockModel:
+    """One index -> time model from each segment's own knots.
+
+    A segment's knots run from its first sample to its last, so no sample falls between two
+    segments and the jump there survives.
+    """
+    kx, ky = (np.concatenate(k) for k in zip(*parts))
+    if len(segments) > 1:
+        ends = np.cumsum([len(x) for x, _ in parts]).tolist()
+        knot_segments = list(zip([0, *ends[:-1]], ends))
+        raw_at = np.zeros(len(kx))  # only needed either side of each join
+        for (a, b), (ka, kb) in zip(segments, knot_segments):
+            raw_at[ka], raw_at[kb - 1] = raw[a], raw[b - 1]
+        ky = _enforce_join_monotonicity(ky, knot_segments, period or _nominal_period(raw), raw_at)
+    return ClockModel(knots_x=kx, knots_y=ky, method=method)
+
+
+def self_model(
     dataset_times: typing.Any,
     n_knots: int = DEFAULT_DEJITTER_KNOTS,
     method: str = DEFAULT_DEJITTER_METHOD,
     gap_threshold_s: float | None = None,
     gaps: np.ndarray | None = None,
-) -> np.ndarray:
+    period: float | None = None,
+) -> ClockModel:
     """Dejitter a stream from its own timestamps: fit ``index -> dataset_time``.
 
-    Returns a monotone, jitter-free timestamp vector the same length as
-    ``dataset_times`` that tracks the stream's slow clock drift. Genuine data
+    The result is monotone and jitter-free and tracks the stream's slow clock drift. Genuine data
     gaps are preserved: the series is split at gaps detected on its own
     timestamps (see :func:`find_real_gaps`; ``gap_threshold_s`` is the jump
     threshold in seconds, or ``None`` to auto-derive per stream), and each
     segment is fit independently so the true jump between segments survives.
     ``gaps`` supplies the gap left edges instead, when they were found on a more
-    reliable timebase (see :func:`detect_group_gaps`).
+    reliable timebase (see :func:`detect_group_gaps`). ``period`` is the nominal
+    sample period when known.
     Used when a stream has no clean sibling to borrow a clock model from.
     """
-    ds = np.asarray(dataset_times, dtype=float)
-    n = ds.shape[0]
-    idx = np.arange(n, dtype=float)
-    base = _smooth_eval(idx, ds, n_knots, method)
+    _check_method(method)
     if gaps is None:
-        gaps = _detect_gaps(ds, gap_threshold_s)
-    if gaps.size == 0:
-        return base
-    out = base.copy()
-    segs = _segments(n, gaps)
-    for a, b in segs:
-        if b - a >= 2:
-            out[a:b] = _smooth_eval(np.arange(b - a, dtype=float), ds[a:b], n_knots, method)
-        else:
-            out[a:b] = ds[a:b]
-    return _enforce_join_monotonicity(out, segs, _nominal_period(ds), ds)
+        gaps = _detect_gaps(dataset_times, gap_threshold_s)
+    segs = _segments(_n(dataset_times), gaps)
+    return _join(
+        [_binned_knots(None, dataset_times, n_knots, a, b) for a, b in segs], segs, dataset_times, period, method
+    )
 
 
-def reconstruct_shared(
+def reconstruct_self(dataset_times: typing.Any, *args: typing.Any, **kwargs: typing.Any) -> np.ndarray:
+    """:func:`self_model`, evaluated at every sample."""
+    return self_model(dataset_times, *args, **kwargs)(np.arange(_n(dataset_times)))
+
+
+def shared_model(
     target_device: typing.Any,
     clean_device: typing.Any,
     clean_dataset: typing.Any,
@@ -395,8 +478,9 @@ def reconstruct_shared(
     method: str = DEFAULT_DEJITTER_METHOD,
     gap_threshold_s: float | None = None,
     gaps: np.ndarray | None = None,
-) -> np.ndarray:
-    """Reconstruct a target stream's dataset timestamps via a shared clock.
+    period: float | None = None,
+) -> ClockModel:
+    """Model a target stream's dataset timestamps (from its sample index) via a shared clock.
 
     ``clean_device -> clean_dataset`` defines the smooth device->dataset clock
     conversion ``C`` (estimated from the cleanest group member). The target's
@@ -410,39 +494,36 @@ def reconstruct_shared(
     at gaps detected on ``target_device`` and each segment is cleaned and
     re-anchored on its own, so the true jump survives while jitter is smoothed.
     ``C`` stays global -- it is continuous over device time regardless of gaps.
-
-    Returns a monotone vector the length of ``target_device``.
     """
     c_map = fit_map(clean_device, clean_dataset, n_knots, method)
-    dev = np.asarray(target_device, dtype=float)
-    tgt = None if target_dataset is None else np.asarray(target_dataset, dtype=float)
-    n = dev.shape[0]
-    idx = np.arange(n, dtype=float)
-    dev_base = _smooth_eval(idx, dev, n_knots, method)
-
-    def through_c(dev_clean: np.ndarray, tgt_seg: np.ndarray | None) -> np.ndarray:
-        r = c_map(dev_clean)
-        if tgt_seg is not None:
-            r = r + float(np.median(tgt_seg - r))
-        return r
-
     if gaps is None:
-        gaps = _detect_gaps(dev, gap_threshold_s)
-    if gaps.size == 0:
-        return through_c(dev_base, tgt)
-    out = np.empty(n, dtype=float)
-    segs = _segments(n, gaps)
+        gaps = _detect_gaps(target_device, gap_threshold_s)
+    segs = _segments(_n(target_device), gaps)
+    parts = []
     for a, b in segs:
-        dev_clean = _smooth_eval(np.arange(b - a, dtype=float), dev[a:b], n_knots, method) if b - a >= 2 else dev[a:b]
-        out[a:b] = through_c(dev_clean, None if tgt is None else tgt[a:b])
+        ix, dev = _binned_knots(None, target_device, n_knots, a, b)
+        # ``C`` bends at its own knots too: with those added, the two maps in turn are one
+        # map that is linear between knots.
+        bends = c_map.knots_x[(c_map.knots_x > dev[0]) & (c_map.knots_x < dev[-1])]
+        kx = np.union1d(ix, np.interp(bends, dev, ix))
+        ky = c_map(np.interp(kx, ix, dev))
+        if target_dataset is not None:
+            # A median of residuals needs them all at once.
+            ky += float(np.median(_load(target_dataset, a, b) - np.interp(np.arange(a, b), kx, ky)))
+        parts.append((kx, ky))
     # Each segment carries its own median anchor, so joins are doubly
     # unconstrained here -- this is the path where the 33-period backward step
     # was observed.
-    return _enforce_join_monotonicity(out, segs, _nominal_period(dev), dev)
+    return _join(parts, segs, target_device, period, method)
+
+
+def reconstruct_shared(target_device: typing.Any, *args: typing.Any, **kwargs: typing.Any) -> np.ndarray:
+    """:func:`shared_model`, evaluated at every sample."""
+    return shared_model(target_device, *args, **kwargs)(np.arange(_n(target_device)))
 
 
 def _detect_gaps(
-    times: np.ndarray,
+    times: typing.Any,
     gap_threshold_s: float | None,
     period: float | None = None,
     tolerance: float = GAP_MIN_S,
@@ -468,38 +549,47 @@ def detect_group_gaps(
     out = {}
     for m in members:
         times = m["dataset"] if m.get("device") is None else m["device"]
-        out[m["key"]] = _detect_gaps(np.asarray(times, dtype=float), gap_threshold_s, m.get("period"), gap_tolerance)
+        out[m["key"]] = _detect_gaps(times, gap_threshold_s, m.get("period"), gap_tolerance)
     return out
 
 
-def _self_fit_resid_std(dataset_times: np.ndarray, n_knots: int, method: str) -> float:
+def _self_fit_resid_std(dataset_times: typing.Any, n_knots: int, method: str) -> float:
     """Std of a stream's timestamps about its own self-fit -- a jitter score."""
-    recon = reconstruct_self(dataset_times, n_knots, method)
-    return float(np.std(np.asarray(dataset_times, dtype=float) - recon))
+    n = _n(dataset_times)
+    fit = ClockTimes(self_model(dataset_times, n_knots, method), n)
+    total = squares = 0.0
+    for a, b in _blocks(n):
+        resid = _load(dataset_times, a, b) - fit[a:b]
+        total += float(resid.sum())
+        squares += float(resid @ resid)
+    return float(np.sqrt(max(0.0, squares / n - (total / n) ** 2)))
 
 
-def reconstruct_group(
+def group_models(
     members: list[dict],
     n_knots: int = DEFAULT_DEJITTER_KNOTS,
     method: str = DEFAULT_DEJITTER_METHOD,
     gap_threshold_s: float | None = None,
     gaps: dict[str, np.ndarray] | None = None,
-) -> dict[str, np.ndarray]:
-    """Reconstruct every member of a shared-clock group.
+) -> dict[str, ClockModel]:
+    """Model the timestamps of every member of a shared-clock group.
 
     ``members`` is a list of ``{"key", "device", "dataset"}`` dicts (``device``
-    may be ``None`` for a lone stream). The cleanest member -- least jitter about
-    its own self-fit -- is dejittered directly and can supply the clock model
-    ``C`` for the rest. A member is reconstructed via that shared model only when
-    it carries device timestamps and is jitterier than both
-    :data:`SHARED_MODEL_JITTER_RATIO` times the clean source and
+    may be ``None`` for a lone stream; ``period``, the nominal sample period, is
+    optional). The cleanest member -- least jitter about its own self-fit -- is
+    dejittered directly and can supply the clock model ``C`` for the rest. A member
+    is reconstructed via that shared model only when it carries device timestamps and
+    is jitterier than both :data:`SHARED_MODEL_JITTER_RATIO` times the clean source and
     :data:`SHARED_MODEL_JITTER_FLOOR_PERIODS` sample periods; otherwise it is
     self-fit, which never imposes a sibling's clock. A single-member group falls
     back to a self-fit. Genuine data gaps are preserved per member (``gaps``, from
     :func:`detect_group_gaps`; found here with ``gap_threshold_s`` when not given,
     ``None`` = auto), and segment joins are kept
     monotone (:func:`_enforce_join_monotonicity`). Returns
-    ``{key: reconstructed_dataset_times}``.
+    ``{key: index -> time model}``.
+
+    A lone member is read once and never held whole. A larger group is gone through
+    several times, so load its timestamps first if reading them is slow.
 
     This is the file-agnostic entry point shared by the read-time slicer and any
     offline NWB-correcting tool.
@@ -510,15 +600,15 @@ def reconstruct_group(
         gaps = detect_group_gaps(members, gap_threshold_s)
     if len(members) == 1:
         m = members[0]
-        return {m["key"]: reconstruct_self(m["dataset"], n_knots, method, gaps=gaps[m["key"]])}
+        return {m["key"]: self_model(m["dataset"], n_knots, method, gaps=gaps[m["key"]], period=m.get("period"))}
 
-    resids = {m["key"]: _self_fit_resid_std(np.asarray(m["dataset"], dtype=float), n_knots, method) for m in members}
+    resids = {m["key"]: _self_fit_resid_std(m["dataset"], n_knots, method) for m in members}
     clean_key = min(resids, key=resids.get)
     clean = next(m for m in members if m["key"] == clean_key)
-    clean_recon = reconstruct_self(clean["dataset"], n_knots, method, gaps=gaps[clean_key])
+    clean_fit = self_model(clean["dataset"], n_knots, method, gaps=gaps[clean_key], period=clean.get("period"))
     clean_resid = resids[clean_key]
 
-    out: dict[str, np.ndarray] = {clean_key: clean_recon}
+    out = {clean_key: clean_fit}
     for m in members:
         if m["key"] == clean_key:
             continue
@@ -531,22 +621,29 @@ def reconstruct_group(
         # trigger each other however far apart their ratio happens to fall.
         threshold = max(
             SHARED_MODEL_JITTER_RATIO * clean_resid,
-            SHARED_MODEL_JITTER_FLOOR_PERIODS * _nominal_period(np.asarray(m["dataset"], dtype=float)),
+            SHARED_MODEL_JITTER_FLOOR_PERIODS * _nominal_period(m["dataset"]),
         )
         rescue = m["device"] is not None and resids[m["key"]] >= threshold
         if rescue:
-            out[m["key"]] = reconstruct_shared(
+            out[m["key"]] = shared_model(
                 target_device=m["device"],
                 clean_device=clean["device"],
-                clean_dataset=clean_recon,
+                clean_dataset=ClockTimes(clean_fit, _n(clean["dataset"])),
                 target_dataset=m["dataset"],
                 n_knots=n_knots,
                 method=method,
                 gaps=gaps[m["key"]],
+                period=m.get("period"),
             )
         else:
-            out[m["key"]] = reconstruct_self(m["dataset"], n_knots, method, gaps=gaps[m["key"]])
+            out[m["key"]] = self_model(m["dataset"], n_knots, method, gaps=gaps[m["key"]], period=m.get("period"))
     return out
+
+
+def reconstruct_group(members: list[dict], *args: typing.Any, **kwargs: typing.Any) -> dict[str, np.ndarray]:
+    """:func:`group_models`, each evaluated at every sample."""
+    n = {m["key"]: _n(m["dataset"]) for m in members}
+    return {key: model(np.arange(n[key])) for key, model in group_models(members, *args, **kwargs).items()}
 
 
 # --- Clock-group detection ------------------------------------------------
@@ -611,7 +708,7 @@ def group_clocks(members: list[dict], center_tol: float = 1.0, rate_tol: float =
 
 
 def cache_lookup(signature: str, key: str, params: tuple) -> np.ndarray | None:
-    """Return a cached reconstruction, or ``None`` on miss / unreadable cache.
+    """Return a cached array, or ``None`` on miss / unreadable cache.
 
     ``signature`` identifies the source file (path + size + mtime); ``key`` the
     stream; ``params`` the fit parameters. Any read error degrades to a miss so
@@ -627,7 +724,7 @@ def cache_lookup(signature: str, key: str, params: tuple) -> np.ndarray | None:
 
 
 def cache_store(signature: str, key: str, params: tuple, arr: np.ndarray) -> None:
-    """Persist a reconstruction. Failures are swallowed -- caching is best-effort."""
+    """Persist an array. Failures are swallowed -- caching is best-effort."""
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         path = _cache_path(signature, key, params)

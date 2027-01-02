@@ -160,3 +160,49 @@ def test_dejitter_applies_to_a_stream_asked_for_by_its_short_name(tmp_path):
     assert names == ["HUB"]  # the partner stays hidden
     assert _n_gaps(rec) == 0
     assert not np.array_equal(rec, converted)
+
+
+def test_a_lone_stream_is_never_loaded_whole(dejitter_gapped_nwb_path, tmp_path, monkeypatch):
+    """Not to fit it, and not at all when the fit is cached, which takes a few kB."""
+    import ezmsg.nwb.clockmodel as cm
+
+    monkeypatch.setattr(cm, "CACHE_DIR", tmp_path / "dejitter")
+    monkeypatch.setattr(cm, "BLOCK", 200)
+    sizes = []
+    load = cm._load
+    monkeypatch.setattr(cm, "_load", lambda *args: sizes.append(len(load(*args))) or load(*args))
+
+    def read():
+        s = NWBSlicer(dejitter_gapped_nwb_path, stream_keys=["HUB"])
+        info = s.get_stream_info("HUB")
+        out = info.timestamps, info.timestamps[:], info.gaps
+        s.close()
+        return out
+
+    lazy, first, gaps = read()
+    assert isinstance(lazy, cm.ClockTimes)
+    assert 0 < max(sizes) < 300
+    assert gaps.size == 1
+
+    sizes.clear()
+    _, again, gaps_again = read()
+    assert not sizes
+    np.testing.assert_array_equal(again, first)
+    np.testing.assert_array_equal(gaps_again, gaps)
+    assert sum(f.stat().st_size for f in (tmp_path / "dejitter").iterdir()) < 5000
+
+
+def test_the_cache_notices_a_replaced_file_without_a_stat(tmp_path, monkeypatch):
+    """All a remote file has is its path, so its own timestamps have to tell."""
+    from conftest import DEJITTER_N, _index_data, _write_dejitter_nwb
+
+    import ezmsg.nwb.clockmodel as cm
+
+    monkeypatch.setattr(cm, "CACHE_DIR", tmp_path / "dejitter")
+    monkeypatch.setattr(NWBSlicer, "_file_signature", lambda self: "abfs://container/file.nwb")
+    _truth, converted, device = dejitter_timestamps()
+    for shift in (0.0, 5.0):
+        path = _write_dejitter_nwb(tmp_path / f"{shift}.nwb", converted + shift, device, _index_data(DEJITTER_N, 4))
+        s = NWBSlicer(path, stream_keys=["HUB"])
+        assert abs(s.get_stream_info("HUB").timestamps[0] - converted[0] - shift) < 0.01
+        s.close()
